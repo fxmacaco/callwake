@@ -1,6 +1,6 @@
 # Architecture
 
-Callwake exists because language servers are accurate but slow to start. It keeps them running in a background daemon and gives short-lived callers, such as shells and coding agents, a small interface to them. It has no parser, type checker or index of its own: every diagnostic, reference and signature comes from a language server, or from Cargo for diagnostics of Rust.
+Callwake exists because language servers are accurate but slow to start. It keeps them running in a background daemon and gives short-lived callers, such as shells and coding agents, a small interface to them. It has no parser, type checker or index of its own: every diagnostic, reference and signature comes from a language server, or for `check` from a program that knows more than the server: Cargo for Rust, the compiler for Zig, PSScriptAnalyzer and ShellCheck.
 
 This document describes the code as it is. For user-facing behavior see [docs/CONFIGURATION.md](docs/CONFIGURATION.md), for the threat model [docs/SECURITY.md](docs/SECURITY.md), and for how the answers are compared with those of real compilers [docs/TESTING.md](docs/TESTING.md).
 
@@ -140,8 +140,19 @@ Built-in servers are looked for in these places:
 | Kotlin | `kotlin-lsp`, also under the name `intellij-server` |
 | C# | `roslyn-language-server`, `csharp-ls` |
 | C, C++ | `clangd` |
+| Dart | `dart language-server` |
+| PHP | `phpantom_lsp` |
+| Vue | `vtsls` or `typescript-language-server`, with the plugin of Vue |
+| Svelte | `svelteserver`, and for the scripts of the project those of TypeScript with a plugin |
+| Lua, Luau | `lua-language-server`, `luau-lsp` |
+| Elixir | `expert` |
+| Swift | `sourcekit-lsp` |
+| Zig | `zls`, with `zig` for `check` |
+| Scala | `metals` |
+| Ruby | `sorbet` if the project has `sorbet/config`, otherwise `ruby-lsp` |
+| PowerShell, Bash | PowerShell Editor Services, `bash-language-server`, with PSScriptAnalyzer and `shellcheck` for `check` |
 
-Those for Java, Kotlin and C# run the build of a project to load it, so they only start in `trusted_workspaces`.
+Those for Java, Kotlin, C#, Elixir, Swift, Scala, Zig and Ruby run the build or other code of a project to load it, so they only start in `trusted_workspaces`.
 
 `tsc` is a server itself since TypeScript 7, and an older one is passed over. It comes first if the project uses version 7 or later, and last if it uses an older one, so that the results are those of its own compiler. If they are not, because no such server is installed or the project is not trusted, `check` is `partial`.
 
@@ -149,11 +160,22 @@ Servers in `PATH` can run programs of the project as well: TypeScript servers lo
 
 The daemon and the servers do not inherit the environment. `src/environment.rs` picks the variables that are passed on.
 
+## Languages
+
+`Language` in `src/daemon/languages.rs` knows the files, manifests and comments of each language. Everything that only concerns one server is in a module of its own in `src/lsp/`, such as `src/lsp/dart.rs` or `src/lsp/scala.rs`, and the differences that many have are in two places:
+
+- `src/lsp/launch.rs` puts together how a server starts: arguments, options, settings, variables, and the *gap*, which is what the server cannot do in this project. With a gap, a check is `partial`.
+- `src/lsp/profile.rs` says how a server spells addresses of files, whether it repeats its reports, whether it has reported by the time it answers, and what it never looks for. The last one becomes the note of a clean result.
+
+A language of the user's own configuration is `Language::Custom`, with what the configuration says about it. Nothing is known about its server. If that one only reports on its own, and the user does not say that its reports come before its answers, a check is never `complete`.
+
+Names of symbols differ as well: one server says `tax(net)`, another `Shop.Cart#tax/1`. `src/lsp/symbols.rs` brings them into one form, so that every tool can look for `Cart.tax`.
+
 ## Knowing when an answer is complete
 
 Most servers answer while they are still loading, from whatever they know by then, and the answer looks complete. Every result of `check` therefore has a status, defined in `src/lsp/verdict.rs`: `complete`, `partial`, `stale` or `unavailable`. An unknown status counts as `partial`, and only `complete` may be shown as clean. Three modules decide which one it is.
 
-**`src/lsp/readiness.rs`** tracks whether the project has been loaded. Each server announces it differently: `rust-analyzer` with its `quiescent` status, Pyright and BasedPyright with a log message about the source files found, `vtsls` and `typescript-language-server` with the end of a progress report. `jdtls` sends a status once it has imported the build, and the C# server of Microsoft a notification once it has loaded all projects. `kotlin-lsp` reports when it has imported the build, but finds no errors in anything for some seconds after that, so `src/lsp/kotlin.rs` runs its command `wait-for-highwatermark` before each question. TypeScript 7 loads what it needs before it answers, so that nothing has to be waited for, and `clangd` takes each file on its own. Requests wait for that signal, by default up to 30 seconds for Rust, 20 for Go, C and C++, 45 for Java and Kotlin, 40 for C# and 15 for the others (`CALLWAKE_INDEXING_TIMEOUT_SECS`). After that, the partial answer is returned and marked as `indexing`.
+**`src/lsp/readiness.rs`** tracks whether the project has been loaded. Each server announces it differently: `rust-analyzer` with its `quiescent` status, Pyright and BasedPyright with a log message about the source files found, `vtsls` and `typescript-language-server` with the end of a progress report. `jdtls` sends a status once it has imported the build, `metals` once it has indexed it, and the C# server of Microsoft a notification once it has loaded all projects. `kotlin-lsp` reports when it has imported the build, but finds no errors in anything for some seconds after that, so `src/lsp/kotlin.rs` runs its command `wait-for-highwatermark` before each question. TypeScript 7 loads what it needs before it answers, so that nothing has to be waited for, and `clangd` takes each file on its own. Requests wait for that signal, by default between 15 seconds for TypeScript and Python and 45 for languages with a build that takes long, such as Java, Scala and Swift (`CALLWAKE_INDEXING_TIMEOUT_SECS`). After that, the partial answer is returned and marked as `indexing`.
 
 **`src/lsp/settle.rs`** decides how long `check` waits for diagnostics. Servers push them, return them on request, or both, and `src/lsp/diagnostics.rs` merges the two. What was pushed before the latest edit is not taken for its result. A warm server gets up to two seconds to report on an edited file. TypeScript servers that only push can never be `complete`, because they report in parts without saying which one is the last. A broken `tsconfig.json` or Pyright configuration, which the servers replace by defaults, makes the result `partial`.
 
@@ -166,6 +188,8 @@ Most servers answer while they are still loading, from whatever they know by the
 
 A request only uses a run that began after it. Concurrent requests for the same package and toolchain wait for each other instead of making Cargo queue up their runs, and share the next one. A run that takes longer than a request may wait goes on, because the crates it has compiled make the next one faster. It ends after ten minutes, or with the daemon.
 
+`src/daemon/zig.rs` does the same for Zig, because `zls` leaves types to the compiler. `zig` only looks at code that something uses, so the file gets a companion that uses all of its public declarations and tests. `src/daemon/scripts/` runs PSScriptAnalyzer and ShellCheck for scripts, several at once, because their servers only check what is open in an editor.
+
 Pyright and BasedPyright need more care. They analyze in slices, and after each one they publish diagnostics for every changed file. For files whose turn has not come yet, these are the old diagnostics under the new version. Only then do they announce by progress that they are not done. After such a report, `check` sends a request that no server knows. The error in return proves that an announcement would have arrived by now. If there is one, `check` waits for the end of the analysis.
 
 `jdtls` does not say which version of a file a report is about, and looks at other files as they were at the last build. `src/lsp/java.rs` therefore lets it build first, and then report on the file. Files outside of the source folders of the build see none of its classes, so that only their syntax errors are kept and the result is `partial`. Files that change while it works on others end up in a queue, and a request can be answered before that. So after the changes, Callwake reports that a file was deleted that never existed, and waits until `jdtls` says that it has no errors in it, which it does in order. `clangd` first reports on an edited file with the old headers and then again. `src/lsp/clangd.rs` waits until it is idle and has answered one more request about the file, which it works on in order. Another thread reads the headers, so on a busy machine it can be idle before that has even begun. That only counts once it has said that it reads them, or after half a second. A header that is not found makes the result `partial`. It looks at most every five seconds whether `compile_commands.json`, `compile_flags.txt` or `.clangd` have changed, so Callwake looks itself and restarts it. And with `compile_flags.txt`, it takes every `.h` file for C, so Callwake tells it the command for these.
@@ -174,7 +198,17 @@ For Pyright and BasedPyright, files that the project does not include are librar
 
 `gopls` runs `go list` when a file is added or removed, so `check` waits up to ten seconds for it. It reads files again by itself as well. If one disappears and comes back in between, it can keep an import for broken that is not, so it is restarted in that case.
 
-Files are always read from disk. `src/daemon/sync.rs` compares the content of the requested file and of all other open documents with what the server has, because an edit can keep the size and the modification time. A file watcher reports changes of files that are not open. If the operating system drops some of them, or a directory disappears without its files being named, the server is replaced, because nobody knows what it missed. macOS may report the end of a directory before what had happened in it until then, so a file that is not on the disk anymore counts as deleted, whatever is reported last, and the end of the outermost directory tells what was below it. On Windows, `DirectoryWatcher` in `src/ipc/windows.rs` does this, because version 7 of the `notify` crate ignores dropped changes there. `tsserver` does not listen to these reports and has its own watchers, which on macOS ignore a change that keeps the modification time, so it is asked to read changed files again. For configuration files, it only has those watchers. It may cache an unfinished version of a file that `tsconfig.json` extends for as long as it runs, so an edited `tsconfig.json` or `jsconfig.json` restarts it. After an edit of another JSON file, `check` waits until half a second has passed, because `tsserver` gives no sign of having noticed. LSP can only transfer text, so a file that is not UTF-8 or contains a NUL byte is an error, and `check` on a directory skips it and is `partial`. If files change during a check, it starts over, up to three times and not beyond the limit for loading a project. After that, the result is `stale`. At most 128 documents stay open per server.
+The servers for the other languages each have their own way of being wrong, which their modules describe. What they have in common:
+
+- **Silence.** Some say nothing about a file without errors, or about one that the project excludes. Dart is asked when its analysis is over, and whether it has sent the other things that it sends for each file it analyzes. Metals is made to compile after the last edit, and the file has to be in a compiled part of the build. For Swift, an empty answer is confirmed by a second one.
+- **Errors elsewhere.** A compiler may stop before it gets to the file that was asked about. If a server works with one, and another file has errors, a file without any is `partial`.
+- **A broken build.** Most servers go on with the last one that worked, or with none, and do not say so, or only in a message for an editor. Callwake reads these messages and the log, looks at the build file itself where there is nothing else, and names the problem.
+- **Old reports.** After a change, a report may still be about the old code. Each module knows what comes after the last of these: an answer to a request that the server works on in order, the end of a compilation, or a second report.
+- **A new start.** What a server cannot learn while it runs, such as a deleted file in Luau, makes Callwake start it again before the next request. A new server for Java, Kotlin or Scala waits until the old one has let go of its data.
+
+`gopls` only reports a package that cannot be imported in the first file that imports it, and an import cycle in one package on the way. `src/lsp/go.rs` follows the imports to find the error that keeps a file from being compiled. It also asks for the report of the file itself, because `gopls` answers that truthfully for files that no package includes, about which it does not say anything otherwise.
+
+Files are always read from disk. `src/daemon/sync.rs` compares the content of the requested file and of all other open documents with what the server has, because an edit can keep the size and the modification time. A file watcher reports changes of files that are not open. Some servers compare the time of a file, or its time and size, with what they know, and pass over a change that keeps them. Such a file is opened, so that they get its content. If the operating system drops some of them, or a directory disappears without its files being named, the server is replaced, because nobody knows what it missed. macOS may report the end of a directory before what had happened in it until then, so a file that is not on the disk anymore counts as deleted, whatever is reported last, and the end of the outermost directory tells what was below it. On Windows, `DirectoryWatcher` in `src/ipc/windows.rs` does this, because version 7 of the `notify` crate ignores dropped changes there. `tsserver` does not listen to these reports and has its own watchers, which on macOS ignore a change that keeps the modification time, so it is asked to read changed files again. For configuration files, it only has those watchers. It may cache an unfinished version of a file that `tsconfig.json` extends for as long as it runs, so an edited `tsconfig.json` or `jsconfig.json` restarts it. After an edit of another JSON file, `check` waits until half a second has passed, because `tsserver` gives no sign of having noticed. LSP can only transfer text, so a file that is not UTF-8 or contains a NUL byte is an error, and `check` on a directory skips it and is `partial`. If files change during a check, it starts over, up to three times and not beyond the limit for loading a project. After that, the result is `stale`. At most 128 documents stay open per server.
 
 ## Symbol lookup and impact
 
@@ -202,7 +236,7 @@ LSP requests take a position, but callers know names. `resolve_symbol` in `src/l
 
 ## Dependents, changes and tests
 
-No language server can be asked which files import another one, and a check of the whole project after each edit takes too long. `src/tools/dependents.rs` reads the source files instead and follows their imports, `use` and `mod`, package clauses and `#include`. Where a language allows more than one reading, it takes all of them: a file too many costs time, and one too few would hide an error. In Java, Kotlin and C#, files of one package use each other without an import, so they are found by the names in them. A name that was just renamed or deleted leads nowhere, so `History` takes those that are gone since the last commit from git. Without git, all files that can see the package count. This list is only used to decide what to check or test. What is wrong always comes from a language server or compiler.
+No language server can be asked which files import another one, and a check of the whole project after each edit takes too long. `src/tools/dependents.rs` reads the source files instead and follows their imports, `use` and `mod`, package clauses and `#include`. For the languages that go by names instead of paths, `src/tools/links.rs` compares the names that a file offers with those that others mention. Where a language allows more than one reading, it takes all of them: a file too many costs time, and one too few would hide an error. In Java, Kotlin and C#, files of one package use each other without an import, so they are found by the names in them. A name that was just renamed or deleted leads nowhere, so `History` takes those that are gone since the last commit from git. Without git, all files that can see the package count. This list is only used to decide what to check or test. What is wrong always comes from a language server or compiler.
 
 `src/tools/edits.rs` changes code for `rename`, `move`, `delete` and `check --fix`:
 
@@ -210,7 +244,7 @@ No language server can be asked which files import another one, and a check of t
 2. The errors in these files and all that depend on them are recorded before and after the change.
 3. If there are new ones, or the command is interrupted, all files get their old content back, except for those that somebody else has changed in the meantime.
 
-`src/tools/move_file.rs` asks the server what a new path changes. Two of them do not answer that, so `#include` lines and the imports of Python (`src/tools/python_moves.rs`) are rewritten by Callwake. `src/tools/delete.rs` asks for all uses of a symbol first and only goes on if there are none. It takes the comments, decorators and header declaration of the symbol along, and lists what is unused now.
+`src/tools/move_file.rs` asks the server what a new path changes. Many do not answer that, so Callwake itself rewrites `#include` lines, the imports of Python (`src/tools/python_moves.rs`), and the paths in scripts and components (`src/tools/path_moves.rs`). `src/tools/delete.rs` asks for all uses of a symbol first and only goes on if there are none. It takes the comments, decorators and header declaration of the symbol along, and lists what is unused now.
 
 `src/tools/imports.rs` corrects imports in two steps, first the missing ones and then those that nothing uses. The proposals come from the server, or from the suggestions of the Rust compiler, through `lsp/imports`. What a file contains apart from its imports has to stay the same. If there are several proposals for a name, the other files of the project decide, or nobody does.
 
@@ -218,7 +252,7 @@ No language server can be asked which files import another one, and a check of t
 
 `src/tools/changes.rs` reads from git what has changed, in a way that runs no program that the repository names. `src/tools/review.rs` compares the outlines before and after, and adds the uses, errors and tests.
 
-`src/tools/affected.rs` picks the test files among the dependents, and the runner from the configuration of the package. It starts the runner itself, not a script of the project, and only in trusted ones. For Java, Kotlin, C and C++, `src/tools/build_tests.rs` uses the build of the project: Gradle or Maven, with the wrapper that comes with it if there is one, and CMake with `ctest`. C# has `dotnet test`.
+`src/tools/affected.rs` picks the test files among the dependents, and the runner from the configuration of the package. It starts the runner itself, not a script of the project, and only in trusted ones. For Java, Kotlin, C and C++, `src/tools/build_tests.rs` uses the build of the project: Gradle or Maven, with the wrapper that comes with it if there is one, and CMake with `ctest`. C# has `dotnet test`. `src/tools/script_tests.rs` has the runners of the other languages.
 
 `src/tools/guard.rs` answers the events of a coding agent. It remembers which files were edited since the last message of the user, checks them and their dependents when the agent wants to finish, and holds it back up to five times while there are errors that it has caused. What went wrong in the check itself never holds it back. `src/tools/before.rs` notes the errors that were there before the first edit of a file, and answers the attempt to read a huge file with its outline, once. With a message of the user, `src/tools/warm.rs` starts the servers early, because some take about half a minute.
 

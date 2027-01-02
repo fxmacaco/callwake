@@ -2,11 +2,11 @@
 
 The worst mistake that Callwake can make is to call broken code clean, because an agent stops looking there. Unit tests alone do not find that, since they only know what somebody has thought of. So errors are also written into files on purpose: Callwake is asked at once, and then the compiler of the language says who was right.
 
-There are two such tests. One goes through known kinds of errors in small projects, and the other plants errors at random in real ones. A third test is about what the operating system reports of changed files, on which the answers depend.
+There are three such tests. One goes through known kinds of errors in small projects, one plants errors at random in real ones, and one tries every command in large projects that a program has written. A fourth test is about what the operating system reports of changed files, on which the answers depend.
 
-## Small projects in eight languages
+## Small projects in 22 languages
 
-[`scripts/truth-harness.mjs`](../scripts/truth-harness.mjs) creates a small project for each language and repeats these steps with every kind of error:
+[`scripts/truth-harness.mjs`](../scripts/truth-harness.mjs), with the projects for most languages in [`scripts/truth-languages.mjs`](../scripts/truth-languages.mjs), creates a small project for each language and repeats these steps with every kind of error:
 
 1. Restore the working code and ask about it. Any error in the answer is a **false alarm**.
 2. Write the error and ask at once. An answer that is `complete` and has no error is a **false clean**.
@@ -31,7 +31,9 @@ About half of them are errors in the file itself, such as a wrong type, an unkno
 - A whole directory is checked, or a file together with everything that depends on it.
 - The configuration is broken or was changed, such as `tsconfig.json`, `Cargo.toml`, a Gradle build or `compile_flags.txt`, or a library was removed from it.
 
-For Rust, TypeScript and Python, a second part repeats what has once led to a false clean: edits while a check is running, edits that keep the size and the time of a file, files below a directory named `build`, and failing build scripts.
+A second part repeats what has once led to a false clean: edits while a check is running, edits that keep the size and the time of a file, files below a directory named `build`, a header that changes together with the file that includes it, and failing build scripts.
+
+With `--trace`, every answer is printed in the order in which it came, with the time it took.
 
 ### Results for 1.2.1
 

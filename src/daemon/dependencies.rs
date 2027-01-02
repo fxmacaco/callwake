@@ -37,7 +37,8 @@ const PACKAGE_DIRS: [&str; 2] = ["site-packages", "dist-packages"];
 #[derive(Debug)]
 pub struct Dependencies {
     language: Language,
-    /// Directories that contain `node_modules`, or Python environments, whether they exist or not.
+    /// Directories that may contain installed packages, or Python environments, whether they exist
+    /// or not.
     places: Vec<PathBuf>,
     installed: Vec<(PathBuf, SystemTime)>,
 }
@@ -47,16 +48,11 @@ impl Dependencies {
     pub fn of(server: &ResolvedServer, language: Language) -> Option<Self> {
         let trust = server.trust.as_ref()?;
         let places = match language {
-            Language::TypeScript | Language::JavaScript => trust.dirs().to_vec(),
+            _ if language.is_script() => trust.dirs().to_vec(),
+            Language::Dart | Language::Php => trust.dirs().to_vec(),
             Language::Python => python_environments(server, trust),
             // Their packages are in a directory of the user, named by files that are watched.
-            Language::Rust
-            | Language::Go
-            | Language::Java
-            | Language::Kotlin
-            | Language::CSharp
-            | Language::C
-            | Language::Cpp => return None,
+            _ => return None,
         };
         let installed = installed_in(&places, language);
         Some(Self {
@@ -74,13 +70,12 @@ impl Dependencies {
 
 /// Returns what tells whether the packages in `places` are still the same.
 fn installed_in(places: &[PathBuf], language: Language) -> Vec<(PathBuf, SystemTime)> {
-    let is_python = language == Language::Python;
-    let records = places.iter().flat_map(|place| {
-        if is_python {
-            python_records(place)
-        } else {
-            node_records(&place.join("node_modules"))
-        }
+    let records = places.iter().flat_map(|place| match language {
+        Language::Python => python_records(place),
+        // What `dart pub get` and Composer write in the end.
+        Language::Dart => vec![place.join(".dart_tool/package_config.json")],
+        Language::Php => vec![place.join("vendor/composer/installed.json")],
+        _ => node_records(&place.join("node_modules")),
     });
     records
         .filter_map(|path| {
@@ -209,6 +204,7 @@ mod tests {
                 path_env: Some(self.bin.clone().into_os_string()),
                 environment: Vec::new(),
                 trust: Some(WorkspaceTrust::new(&self.root.join("package"), &global)),
+                custom: None,
             };
             Dependencies::of(&server, language).unwrap()
         }

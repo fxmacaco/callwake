@@ -13,8 +13,8 @@ use tokio::net::windows::named_pipe::{
 use tokio::process::{Child, Command};
 use tokio::time::sleep;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_MORE_DATA, ERROR_PIPE_BUSY, FALSE, HANDLE, INVALID_HANDLE_VALUE,
-    TRUE, WAIT_OBJECT_0,
+    CloseHandle, LocalFree, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_PIPE_BUSY, FALSE,
+    HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -456,8 +456,17 @@ impl Drop for OwnedKernelHandle {
     }
 }
 
-/// Size of each buffer for changes, the most that network drives support.
-const WATCH_BUFFER_BYTES: usize = 64 * 1024;
+/// Size of each buffer for changes. A compiler writes thousands of files at once, and the system
+/// keeps no more of them than this.
+const WATCH_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// The most that network drives support.
+const NETWORK_BUFFER_BYTES: usize = 64 * 1024;
+
+fn watch_buffers(bytes: usize) -> [Box<[u32]>; 2] {
+    let buffer = || vec![0u32; bytes / size_of::<u32>()].into_boxed_slice();
+    [buffer(), buffer()]
+}
 
 /// Requests the changes in a directory one after the other.
 struct DirectoryReader {
@@ -486,29 +495,40 @@ impl DirectoryReader {
                 ptr::null_mut(),
             )
         })?;
-        let buffer = || vec![0u32; WATCH_BUFFER_BYTES / size_of::<u32>()].into_boxed_slice();
         Ok(Self {
             directory,
             completed: OwnedKernelHandle::new_event()?,
             // SAFETY: a zero-initialized `OVERLAPPED` is valid.
             overlapped: Box::new(unsafe { zeroed() }),
-            buffers: [buffer(), buffer()],
+            buffers: watch_buffers(WATCH_BUFFER_BYTES),
             current: 0,
             is_pending: false,
         })
+    }
+
+    /// Makes the first request. Its size is also the one of what the system keeps.
+    fn start_first(&mut self) -> io::Result<()> {
+        match self.start() {
+            Err(err) if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+                self.buffers = watch_buffers(NETWORK_BUFFER_BYTES);
+                self.start()
+            }
+            started => started,
+        }
     }
 
     /// Requests the next changes. The first request also makes the system keep those that happen
     /// between two requests.
     fn start(&mut self) -> io::Result<()> {
         self.overlapped.hEvent = self.completed.0;
+        let buffer = &mut self.buffers[self.current];
         // SAFETY: the buffer and `overlapped` are on the heap and stay there until the request
         // has ended, which `drop` waits for. The buffer is aligned to 32 bits as required.
         let started = unsafe {
             ReadDirectoryChangesW(
                 self.directory.0,
-                self.buffers[self.current].as_mut_ptr().cast::<c_void>(),
-                WATCH_BUFFER_BYTES as u32,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                size_of_val::<[u32]>(buffer) as u32,
                 TRUE,
                 FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -642,7 +662,7 @@ impl DirectoryWatcher {
             // Requests end with the thread that made them, so all of them are made here.
             .spawn(move || {
                 let reader = DirectoryReader::open(&root).and_then(|mut reader| {
-                    reader.start()?;
+                    reader.start_first()?;
                     Ok(reader)
                 });
                 match reader {

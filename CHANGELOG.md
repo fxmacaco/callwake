@@ -6,8 +6,64 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.0] - 2027-01-02
+
+Thirteen more languages, and any other that has a language server. Every command was tried in a large project for each language, and the answers were compared with the compiler or official checker of 22 languages. That has shown mistakes in the languages from before as well, which are corrected below.
+
+### Upgrading
+
+- `callwake update` of 1.2.1 and older versions does not know how to check where a release comes from, and only compares checksums. From 1.3.0 on, it does both.
+
+### Added
+
+- **Dart and Flutter** with the server that comes with the language, **PHP** with `phpantom_lsp`, **Lua** with `lua-language-server`, **Luau** with `luau-lsp` and the types of Roblox, **Elixir** with `expert`, the official server, **Swift** with `sourcekit-lsp`, **Scala** with `metals`, and **Zig** with `zls` and the compiler.
+- **Vue and Svelte**, together with the TypeScript around them: a component that uses a changed file is checked with it, and a rename goes through both.
+- **Ruby** with `ruby-lsp`, which knows syntax and style, or with `sorbet` in projects that use it, which knows types. **PowerShell** with PowerShell Editor Services and PSScriptAnalyzer, and **Bash** with `bash-language-server` and ShellCheck.
+- **Any other language**: `[languages.<name>]` in your own configuration names the files and the server. All commands then work as far as the server can do it. A repository cannot add one.
+- `callwake install` and `setup` also set up **Gemini CLI, Cursor and VS Code** with the Copilot CLI.
+- `callwake update` only installs a release with a signed proof that the workflow of this repository has built it on GitHub for this tag, and refuses it otherwise. No other program is needed for that.
+- A clean answer says what was not looked for, if the server does not know types or a file switches its checks off: `[note: @ts-nocheck switches off the checks of this file]`. The MCP tool and the hooks say so as well.
+- `callwake tests` knows `dart test`, `flutter test`, PHPUnit, Pest, busted, LuaUnit, `mix test`, `swift test`, `zig build test`, sbt, Scala CLI, Gradle and Maven for Scala, Minitest, RSpec, Pester and plain scripts. For C and C++, it also names test files without a CMake project.
+- `callwake move` works out the new paths in Ruby, Lua, Luau, Zig, PowerShell, Bash, PHP, Vue and Svelte itself, and completes what the server for Scala leaves out.
+- `scripts/truth-harness.mjs` covers 22 languages with new kinds of errors, and `--trace` shows all answers in order.
+
+### Changed
+
+- **Java is faster.** After the change of a class, the server only builds what is needed, and everything that depends on a file is checked at once. In a generated project with 303 classes, `check` of a file takes 0.3 s instead of 1.9 s, `check --dependents` 4.4 s instead of giving up after 45 s, and `rename` 13 s instead of 58 s.
+- `callwake setup` lists everything that is missing at once, including programs that it needs itself, and waits for files that are still in use on Windows.
+- The report of failed tests is shorter: it leaves out tests that pass, lines that say the same again and remarks of the runner.
+- For Rust, only tests of crates that have some are named. `map` leaves out empty files.
+- A check of a directory with scripts may take 45 seconds. Servers for Java and C# get more time to start.
+- If a language server knows only a part of the project, the warning says what to look at. A server that is started again names the reason.
+- Fewer needless new starts of a server while a compiler writes many files.
+- Files that the project itself excludes are also counted for the dependents of a file, and not only for a directory.
+- `INSTRUCTIONS` for MCP clients, the help texts and the skill name the new languages. The list of tools has not become longer.
+- All documents describe this version: the configuration has a paragraph about each language, the security model names the new servers and what an update checks, and the architecture what the servers have in common.
+
 ### Fixed
 
+Code that was called clean although the compiler rejects it:
+
+- **Go:** a file that imports a package that does not exist or that closes an import cycle, which `gopls` only reports in one of the files concerned. A file that no package includes because of its build constraints, and files in `testdata` or in directories that start with `_`.
+- **Go, Java and Kotlin:** a file that was changed but kept an old date, as some tools leave it.
+- **Java:** a file that was asked about while its build was being loaded again. A build that is broken is named until it is corrected, which is noticed without a new start, also with Maven and several modules.
+- **Kotlin:** a file outside of the source folders. A build that was broken at the start and corrected later is noticed.
+- **C#:** files of a project that could not be loaded, or that refer to one, with both servers. Files that no project includes. `csharp-ls` is started again when a project file changes.
+- **Python:** a file under `ignore` in the configuration of Pyright.
+- **C and C++:** a header that changes together with the file that was asked about, within a second and with the same size.
+- **All languages:** an error that was forgotten when its file was closed because too many were open, with servers that say everything only once. Errors were kept for a file that was deleted while it was open.
+
+Other mistakes:
+
+- `impact`, `rename` and `delete` in Rust with a broken `Cargo.toml` said that a name has no uses. They now say that they do not know.
+- In C and C++, `impact` stopped at 1,000 uses and `rename` at 50 files, which are limits of `clangd`. If a file with errors may hide more uses, `impact` says so.
+- A broken `go.mod` led to 20 to 45 seconds of waiting, and the old error stayed for a while after the correction. `gopls` also kept a package for missing after a cycle was removed. Errors were listed twice in checks of a directory.
+- Kotlin lost its connection to Gradle now and then, and stayed without a build. It tries again.
+- A new server for Java or Kotlin could start before the old one had let go of its data, and then knew nothing.
+- On Linux, TypeScript servers noticed new and returned files a second late.
+- JavaScript without `checkJs` was called clean without saying that only its syntax is checked.
+- `move` of a Java class into a package that does not exist yet.
+- On Windows, a very deep outline could end the program, because its main thread has little memory for that.
 - On Windows, `callwake update` and `install.ps1` failed if a program from before the last update was still running, such as the MCP server of an editor that had stayed open. Each old version now keeps a file of its own until nothing uses it anymore.
 
 ## [1.2.1] - 2027-01-01

@@ -149,6 +149,40 @@ const TOOLCHAIN_NAMES: &[&str] = &[
     "PYTHONDONTWRITEBYTECODE",
     "PYTHONUNBUFFERED",
     "PYTHONHASHSEED",
+    // Dart and Flutter
+    "PUB_CACHE",
+    "PUB_HOSTED_URL",
+    "FLUTTER_ROOT",
+    "FLUTTER_STORAGE_BASE_URL",
+    // PHP, without PHP_INI_SCAN_DIR, which can load code
+    "COMPOSER_HOME",
+    "COMPOSER_VENDOR_DIR",
+    // Elixir and Erlang, without ERL_FLAGS and others that can run code
+    "MIX_HOME",
+    "MIX_ENV",
+    "MIX_TARGET",
+    "HEX_HOME",
+    "HEX_MIRROR",
+    "ERLANG_HOME",
+    // Zig
+    "ZIG_GLOBAL_CACHE_DIR",
+    "ZIG_LOCAL_CACHE_DIR",
+    "ZIG_LIB_DIR",
+    // Scala, without SBT_OPTS and others that can load code
+    "COURSIER_CACHE",
+    "COURSIER_REPOSITORIES",
+    // Ruby, without RUBYOPT, which can load code
+    "GEM_HOME",
+    "GEM_PATH",
+    "BUNDLE_PATH",
+    // Lua
+    "LUA_PATH",
+    "LUA_CPATH",
+    // PowerShell
+    "PSMODULEPATH",
+    // Swift
+    "TOOLCHAINS",
+    "SWIFT_EXEC",
 ];
 
 /// Beginnings of further names like those in [`SHARED_NAMES`].
@@ -187,6 +221,10 @@ const TOOLCHAIN_PREFIXES: &[&str] = &[
     "PYENV_",
     "UV_",
     "NIX_",
+    "RBENV_",
+    "CHRUBY_",
+    "SDKMAN_",
+    "SWIFTLY_",
 ];
 
 /// Differ between shells and editors with the same tools, and do not change what a server reports.
@@ -205,6 +243,8 @@ const PER_SHELL_NAMES: &[&str] = &[
     "RUST_LIB_BACKTRACE",
     "RUST_LOG",
     "VOLTA_HOME",
+    "RBENV_SHELL",
+    "SDKMAN_OFFLINE_MODE",
 ];
 
 /// Beginnings of further names like those in [`PER_SHELL_NAMES`]. Which Node.js they lead to shows
@@ -235,6 +275,14 @@ const CODE_PATHS: &[&str] = &[
     "PYTHONUSERBASE",
     "PYTHONPATH",
     "NODE_PATH",
+    "FLUTTER_ROOT",
+    "MIX_HOME",
+    "ERLANG_HOME",
+    "GEM_HOME",
+    "GEM_PATH",
+    "BUNDLE_PATH",
+    "PSMODULEPATH",
+    "SWIFT_EXEC",
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH",

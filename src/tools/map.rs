@@ -16,7 +16,7 @@ use crate::daemon::files::read_text_within;
 use crate::daemon::root::Language;
 use crate::error::{CallwakeError, Result};
 use crate::tools::dependents::{overview, Overview};
-use crate::tools::outline::{is_name, symbols_of_all, OutlineSymbol};
+use crate::tools::outline::{symbols_of_all, OutlineSymbol};
 use crate::tools::path_filter::is_production_path;
 use crate::tools::sources::read_source_files;
 use crate::tools::{confine_to_current_workspace, finish_report, format_path_display, ToolBackend};
@@ -176,8 +176,9 @@ pub async fn execute_map(backend: &ToolBackend, dir: &Path) -> Result<MapSummary
     let counts = spawn_blocking(move || files_with(&dir, &root, &names));
     let counts = counts.await.map_err(std::io::Error::from)?;
     let mut described = Vec::new();
-    for (mut file, symbols) in summary.most_used.drain(..).zip(symbols) {
-        (file.symbols, file.omitted_symbols) = main_symbols(&symbols, &counts);
+    for ((mut file, symbols), path) in summary.most_used.drain(..).zip(symbols).zip(&files) {
+        let language = Language::from_path(path)?;
+        (file.symbols, file.omitted_symbols) = main_symbols(&symbols, &counts, language);
         let only_names_files = file.symbols.is_empty() && !symbols.is_empty();
         if !only_names_files {
             described.push(file);
@@ -228,8 +229,10 @@ fn choose(found: &Overview, texts: &[Text], is_secondary: &[bool]) -> (Vec<usize
     let production = || (0..found.files.len()).filter(|index| !is_secondary[*index]);
     let mut most_used: Vec<usize> = production().collect();
     // In a project with a single file, there is nothing else to show.
-    if most_used.iter().any(|index| found.users[*index] > 0) {
-        most_used.retain(|index| found.users[*index] > 0);
+    let is_used = |index: &usize| found.users[*index] > 0 && texts[*index].lines > 0;
+    if most_used.iter().any(is_used) {
+        // Nobody learns anything from an empty `__init__.py`.
+        most_used.retain(is_used);
     }
     most_used.sort_by_key(|index| Reverse((found.users[*index], texts[*index].lines)));
     most_used.truncate(MAX_FILES + SPARE_FILES);
@@ -259,6 +262,10 @@ fn files_with(dir: &Path, root: &Path, names: &HashSet<String>) -> HashMap<Strin
     let look = |_: &Path, text: String| {
         let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
         let words = text.split(|c| !is_part(c));
+        // Shells allow hyphens in names, and Ruby and Elixir have such as `valid?`.
+        let is_wider_part = |c: char| is_part(c) || matches!(c, '-' | '?' | '!');
+        let wider_words = text.split(|c| !is_wider_part(c));
+        let words = words.chain(wider_words);
         let found: HashSet<String> = words.filter_map(|word| names.get(word).cloned()).collect();
         found
     };
@@ -273,19 +280,30 @@ fn files_with(dir: &Path, root: &Path, names: &HashSet<String>) -> HashMap<Strin
 fn main_symbols(
     symbols: &[OutlineSymbol],
     counts: &HashMap<String, usize>,
+    language: Language,
 ) -> (Vec<String>, usize) {
+    // In these, a module is what everything in the file belongs to.
+    let has_modules = matches!(
+        language,
+        Language::Ruby | Language::Elixir | Language::Scala | Language::Custom(_)
+    );
     let mut found: Vec<&OutlineSymbol> = Vec::new();
     let mut open: Vec<&OutlineSymbol> = symbols.iter().rev().collect();
     while let Some(symbol) = open.pop() {
         // It is spread over many files, and everything in C# is in one.
-        if symbol.kind == "namespace" {
+        let is_opened = match symbol.kind.as_str() {
+            "namespace" | "pkg" => true,
+            "mod" => has_modules && !symbol.children.is_empty(),
+            _ => false,
+        };
+        if is_opened {
             open.extend(symbol.children.iter().rev());
             continue;
         }
         // An implementation has no name of its own, and a module is another file or its tests.
         let name = symbol.bare_name();
         let is_known = || found.iter().any(|known| known.bare_name() == name);
-        if is_name(name) && symbol.kind != "mod" && !is_known() {
+        if symbol.has_name() && symbol.kind != "mod" && !is_known() {
             found.push(symbol);
         }
     }
@@ -313,6 +331,37 @@ fn describe_itself(text: &str, language: Language) -> Option<String> {
     let mut lines = text.trim_start_matches('\u{feff}').lines().map(str::trim);
     let mut said = String::new();
     let mut quote = None;
+    let in_text = match language {
+        Language::Elixir => text.split_once("@moduledoc ").map(|(_, rest)| {
+            let is_long = rest.trim_start().starts_with("\"\"\"");
+            let quote = if is_long { "\"\"\"" } else { "\"" };
+            rest.split(quote).nth(1).unwrap_or_default()
+        }),
+        Language::PowerShell => text.split_once(".SYNOPSIS").map(|(_, rest)| rest),
+        _ => None,
+    };
+    if let Some(rest) = in_text {
+        let paragraph = rest.trim_start().lines().map(str::trim);
+        paragraph
+            .take_while(|line| !line.is_empty())
+            .for_each(|line| push_words(&mut said, line));
+        lines = "".lines().map(str::trim);
+    }
+    let own_markers: Vec<&str>;
+    let markers: &[&str] = match language {
+        Language::Python
+        | Language::Ruby
+        | Language::Elixir
+        | Language::PowerShell
+        | Language::Bash => &["#"],
+        Language::Lua | Language::Luau => &["---", "--"],
+        Language::Vue | Language::Svelte => &["<!--", "//", "/**", "/*", "*/", "*"],
+        Language::Custom(custom) => {
+            own_markers = custom.line_comments.iter().map(String::as_str).collect();
+            &own_markers
+        }
+        _ => &["//!", "///", "//", "/**", "/*", "*/", "*"],
+    };
     for line in lines.by_ref().take(40) {
         if let Some(end) = quote {
             let (part, is_last) = line
@@ -326,6 +375,10 @@ fn describe_itself(text: &str, language: Language) -> Option<String> {
         }
         let is_directive = line.starts_with("#!")
             || line.starts_with("# -*-")
+            || line.starts_with("# frozen_string_literal")
+            || line.starts_with("# shellcheck")
+            || line.starts_with("--!")
+            || line.starts_with("<?php")
             || line.starts_with("'use ")
             || line.starts_with("\"use ");
         if is_directive || (line.is_empty() && said.is_empty()) {
@@ -344,16 +397,12 @@ fn describe_itself(text: &str, language: Language) -> Option<String> {
                 continue;
             }
         }
-        let markers: &[&str] = if language == Language::Python {
-            &["#"]
-        } else {
-            &["//!", "///", "//", "/**", "/*", "*/", "*"]
-        };
         let comment = markers.iter().find_map(|marker| line.strip_prefix(*marker));
         let Some(comment) = comment else {
             break;
         };
-        let comment = comment.trim_end_matches("*/").trim();
+        let comment = comment.trim_end_matches("*/").trim_end_matches("-->");
+        let comment = comment.trim();
         if comment.is_empty() && !said.is_empty() {
             break;
         }
@@ -391,8 +440,8 @@ fn shorten(text: &str) -> String {
 /// Returns the description in the manifest in `dir`.
 fn project_description(dir: &Path, root: &Path) -> Option<String> {
     let read = |name: &str| read_text_within(root, &dir.join(name)).ok();
-    let from_json = || {
-        let manifest: Value = serde_json::from_str(&read("package.json")?).ok()?;
+    let from_json = |name: &str| {
+        let manifest: Value = serde_json::from_str(&read(name)?).ok()?;
         Some(manifest["description"].as_str()?.to_string())
     };
     let from_toml = |name: &str, table: &str| {
@@ -400,9 +449,21 @@ fn project_description(dir: &Path, root: &Path) -> Option<String> {
         let description = manifest.get(table)?.get("description")?;
         Some(description.as_str()?.to_string())
     };
-    let found = from_json()
+    // `description: "What it does"`, in YAML or in the options of `mix`.
+    let from_option = |name: &str| {
+        let manifest = read(name)?;
+        let mut lines = manifest.lines().map(str::trim);
+        let value = lines.find_map(|line| line.strip_prefix("description:"))?;
+        let value = value.trim().trim_end_matches(',').trim_matches(['"', '\'']);
+        let is_text = !value.is_empty() && !value.starts_with(['>', '|']) && !value.ends_with("()");
+        is_text.then(|| value.to_string())
+    };
+    let found = from_json("package.json")
         .or_else(|| from_toml("Cargo.toml", "package"))
-        .or_else(|| from_toml("pyproject.toml", "project"))?;
+        .or_else(|| from_toml("pyproject.toml", "project"))
+        .or_else(|| from_json("composer.json"))
+        .or_else(|| from_option("pubspec.yaml"))
+        .or_else(|| from_option("mix.exs"))?;
     let mut text = String::new();
     push_words(&mut text, &found);
     (!text.is_empty()).then(|| shorten(&text))
@@ -470,6 +531,7 @@ pub fn format_map_text(summary: &MapSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::outline::Word;
 
     #[test]
     fn files_describe_themselves() {
@@ -488,6 +550,36 @@ mod tests {
             about("'''One line'''\n", Language::Python).unwrap(),
             "One line"
         );
+        for (text, language) in [
+            (
+                "defmodule A do\n  @moduledoc \"\"\"\n  Counts\n  things.\n\n  More.\n  \"\"\"\nend\n",
+                Language::Elixir,
+            ),
+            (
+                "defmodule A do\n  @moduledoc \"Counts things.\"\nend\n",
+                Language::Elixir,
+            ),
+            ("<?php\n// Counts things.\nnamespace A;\n", Language::Php),
+            (
+                "--!strict\n--- Counts things.\nlocal M = {}\n",
+                Language::Luau,
+            ),
+            (
+                "<#\n.SYNOPSIS\n    Counts things.\n.NOTES\n#>\n",
+                Language::PowerShell,
+            ),
+            (
+                "#!/bin/sh\n# shellcheck shell=sh\n# Counts things.\n",
+                Language::Bash,
+            ),
+            (
+                "<!-- Counts things. -->\n<script></script>",
+                Language::Vue,
+            ),
+        ] {
+            let said = about(text, language).unwrap_or_default();
+            assert!(said.starts_with("Counts things"), "{language:?}: {said}");
+        }
         assert_eq!(about("// Copyright 2026 A\nx();\n", Language::Go), None);
         assert_eq!(about("import a;\n// later\n", Language::Java), None);
         let long = format!("// {}\n", "word ".repeat(60));
@@ -496,8 +588,25 @@ mod tests {
     }
 
     #[test]
+    fn empty_files_are_left_out() {
+        let found = |users: &[usize]| Overview {
+            files: vec!["shop/__init__.py".into(), "shop/cart.py".into()],
+            users: users.to_vec(),
+            uses: vec![0, 1],
+            truncated: false,
+        };
+        let texts = [0, 30].map(|lines| Text { lines, about: None });
+        let (most_used, _) = choose(&found(&[9, 1]), &texts, &[false, false]);
+        assert_eq!(most_used, [1]);
+        // Nothing is left out if nothing else would be there.
+        let (most_used, _) = choose(&found(&[9, 0]), &texts, &[false, false]);
+        assert!(most_used.contains(&0));
+    }
+
+    #[test]
     fn what_others_mention_most_comes_first() {
         let symbol = |name: &str, kind: &str| OutlineSymbol {
+            word: Word::of(name, kind, Language::Rust),
             name: name.to_string(),
             kind: kind.to_string(),
             detail: None,
@@ -514,8 +623,12 @@ mod tests {
             symbol("total", "fn"),
         ];
         let counts = HashMap::from([("Cart".to_string(), 7), ("total".to_string(), 2)]);
-        let (names, omitted) = main_symbols(&symbols, &counts);
+        let (names, omitted) = main_symbols(&symbols, &counts, Language::Rust);
         assert_eq!(names, ["struct Cart", "fn total", "fn helper"]);
         assert_eq!(omitted, 0);
+        let mut module = symbol("Shop.Cart", "mod");
+        module.children = vec![symbol("new", "fn"), symbol("total", "fn")];
+        let (names, _) = main_symbols(&[module], &counts, Language::Elixir);
+        assert_eq!(names, ["fn total", "fn new"]);
     }
 }

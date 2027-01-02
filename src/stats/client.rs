@@ -13,6 +13,7 @@ const ENV_CLIENTS: &[(&str, &str)] = &[
     ("CODEX_CLI", "Codex"),
     ("OPENAI_CODEX", "Codex"),
     ("ANTIGRAVITY", "Antigravity"),
+    ("GEMINI_CLI", "Gemini CLI"),
     ("T3_CODE", "T3 Code"),
     ("WINDSURF_SESSION", "Windsurf"),
     ("ZED_TERM", "Zed"),
@@ -49,6 +50,7 @@ fn known(name: &str) -> Option<&'static str> {
         ("openai-codex", "Codex"),
         ("codex", "Codex"),
         ("antigravity", "Antigravity"),
+        ("gemini", "Gemini CLI"),
         ("t3 code", "T3 Code"),
         ("t3-code", "T3 Code"),
         ("t3code", "T3 Code"),
@@ -60,6 +62,7 @@ fn known(name: &str) -> Option<&'static str> {
         ("vscode", "VS Code"),
         ("code-insiders", "VS Code"),
         ("code - insiders", "VS Code"),
+        ("copilot", "Copilot"),
     ] {
         if lower.contains(key) {
             return Some(label);
@@ -426,6 +429,8 @@ mod tests {
             ("openai-codex", "Codex"),
             ("codex", "Codex"),
             ("antigravity", "Antigravity"),
+            ("gemini-cli-mcp-client", "Gemini CLI"),
+            ("github-copilot-cli", "Copilot"),
             ("t3", "T3 Code"),
             ("t3-code", "T3 Code"),
             ("T3 Code", "T3 Code"),

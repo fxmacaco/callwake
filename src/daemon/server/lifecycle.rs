@@ -69,11 +69,10 @@ impl DaemonState {
                 continue;
             };
             // The one for Kotlin is a whole development environment, which has 2 GiB for its objects
-            // alone and keeps Gradle running.
-            let factor = if key.language == Language::Kotlin {
-                2
-            } else {
-                1
+            // alone and keeps Gradle running. Metals keeps a compiler running in a second one.
+            let factor = match key.language {
+                Language::Kotlin | Language::Scala => 2,
+                _ => 1,
             };
             let limit = factor * self.config.max_child_rss_bytes;
             if rss > limit && self.remove_unused_session(&key, &session) {

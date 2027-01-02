@@ -97,6 +97,28 @@ impl DiagnosticItem {
 }
 
 impl DiagnosticItem {
+    /// Returns true if the code fails like that: for every error, and for warnings that something is
+    /// not there or does not fit. Some servers do not call that an error, because it is only noticed
+    /// when the code runs.
+    pub fn is_failure(&self) -> bool {
+        if self.severity != DiagnosticSeverity::Warning {
+            return self.severity == DiagnosticSeverity::Error;
+        }
+        let code = self.code.as_deref().unwrap_or_default();
+        match self.source.as_deref() {
+            Some("phpantom") => code.starts_with("unknown_") || code == "namespace_mismatch",
+            Some("Lua Diagnostics.") => {
+                code.starts_with("undefined-")
+                    || code.starts_with("missing-")
+                    || code.ends_with("-mismatch")
+            }
+            Some("Elixir") => ["is undefined", "incompatible types", "unknown key"]
+                .iter()
+                .any(|sign| self.message.contains(sign)),
+            _ => false,
+        }
+    }
+
     /// Parses a diagnostic as reported by `tsserver`, whose lines and offsets start at one.
     pub fn from_tsserver_value(uri: String, value: &Value) -> Option<Self> {
         let position = |field: &str| {
@@ -142,6 +164,9 @@ pub struct DiagnosticsSummary {
     /// Why `status` is not [`CheckStatus::Complete`].
     #[serde(default)]
     pub reason: Option<String>,
+    /// What the server of these files does not look for, however complete the result is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<String>,
     /// The files the result is about.
     #[serde(default)]
     pub scope: Option<CheckScope>,
@@ -152,6 +177,9 @@ pub struct DiagnosticsSummary {
     /// `reason` and `scope`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncovered: Option<UncoveredFiles>,
+    /// Why the project itself leaves this file out. It only counts if somebody asks for this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excluded: Option<String>,
     /// Compiler errors in files outside the scope.
     #[serde(default)]
     pub errors_elsewhere: usize,
@@ -433,11 +461,29 @@ impl DiagnosticsStore {
         })
     }
 
+    /// Returns true if there is a report on `uri`, or errors in any other file, that the server has
+    /// not repeated since `revision`.
+    pub fn has_reports_until(&self, uri: &str, revision: u64) -> bool {
+        self.by_uri.iter().any(|(reported, entry)| {
+            let is_error = |item: &DiagnosticItem| item.severity == DiagnosticSeverity::Error;
+            let counts = |item| reported == uri || is_error(item);
+            entry.push_revision <= revision && entry.push_items.iter().any(counts)
+        })
+    }
+
     /// Returns true when non-empty pushed diagnostics are stored for `uri`.
     pub fn has_push_items(&self, uri: &str) -> bool {
         self.by_uri
             .get(uri)
             .is_some_and(|e| !e.push_items.is_empty())
+    }
+
+    /// Returns true if the latest push for `uri` has an error.
+    pub fn has_push_errors(&self, uri: &str) -> bool {
+        self.by_uri.get(uri).is_some_and(|e| {
+            let mut items = e.push_items.iter();
+            items.any(|item| item.severity == DiagnosticSeverity::Error)
+        })
     }
 
     /// Returns true if the latest push for `uri` has a message that contains `text`.
@@ -450,6 +496,13 @@ impl DiagnosticsStore {
         let mut items = self.by_uri.get(uri)?.push_items.iter();
         let found = items.find(|item| item.code.as_deref() == Some(code))?;
         found.message.lines().next()
+    }
+
+    /// Returns true if the server has reported an error in the file at `uri` on its own.
+    pub fn has_pushed_error(&self, uri: &str) -> bool {
+        let items = self.by_uri.get(uri).map(|entry| &entry.push_items);
+        let is_error = |item: &DiagnosticItem| item.severity == DiagnosticSeverity::Error;
+        items.is_some_and(|items| items.iter().any(is_error))
     }
 
     /// Returns true when non-empty pulled diagnostics are stored for `uri`.
@@ -662,6 +715,32 @@ mod tests {
         assert_eq!(summary.diagnostics.len(), 20);
         assert_eq!(summary.truncated_count, 15);
         assert_eq!(summary.overflow_notice.as_deref(), Some("...and 15 more"));
+    }
+
+    #[test]
+    fn some_warnings_are_failures() {
+        let is_failure = |source: &str, code: &str, message: &str| {
+            let item = DiagnosticItem {
+                source: Some(source.to_string()),
+                code: Some(code.to_string()),
+                ..mk_diag("file:///a", 0, DiagnosticSeverity::Warning, message)
+            };
+            item.is_failure()
+        };
+        assert!(is_failure("phpantom", "unknown_class", "Class A not found"));
+        assert!(!is_failure("phpantom", "unhandled_match", "a"));
+        assert!(is_failure("Lua Diagnostics.", "undefined-global", "a"));
+        assert!(is_failure("Lua Diagnostics.", "param-type-mismatch", "a"));
+        assert!(!is_failure("Lua Diagnostics.", "unused-local", "a"));
+        assert!(is_failure("Elixir", "", "Shop.a/1 is undefined or private"));
+        assert!(!is_failure("Elixir", "", "variable \"a\" is unused"));
+        assert!(!is_failure("eslint", "undefined-global", "a"));
+        for (severity, fails) in [
+            (DiagnosticSeverity::Error, true),
+            (DiagnosticSeverity::Information, false),
+        ] {
+            assert_eq!(mk_diag("file:///a", 0, severity, "a").is_failure(), fails);
+        }
     }
 
     #[test]

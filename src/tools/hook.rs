@@ -6,7 +6,7 @@ use tokio::time::timeout;
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
 use crate::error::Result;
-use crate::lsp::diagnostics::{DiagnosticSeverity, DiagnosticsSummary};
+use crate::lsp::diagnostics::DiagnosticsSummary;
 use crate::lsp::verdict::{CheckStatus, Verdict};
 use crate::stats::{detect_client, record_for_client};
 use crate::tools::before::KnownErrors;
@@ -108,7 +108,7 @@ pub fn format_hook_report(
     let errors: Vec<_> = summary
         .diagnostics
         .iter()
-        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .filter(|d| d.is_failure())
         .collect();
     let display = format_path_display(file, cwd);
     let more = if summary.truncated_count > 0 && errors.len() == summary.diagnostics.len() {
@@ -139,6 +139,11 @@ pub fn format_hook_report(
         out.push_str(": ");
         out.push_str(&reason);
     }
+    let is_clean = summary.is_complete() && errors.is_empty();
+    if let Some(limits) = summary.limits.as_ref().filter(|_| is_clean) {
+        out.push_str(", and ");
+        out.push_str(limits);
+    }
     out.push('\n');
     for err in errors {
         let line = err.range.start.line + 1;
@@ -159,6 +164,7 @@ pub fn format_hook_report(
 mod tests {
     use super::*;
     use crate::lsp::diagnostics::DiagnosticItem;
+    use crate::lsp::diagnostics::DiagnosticSeverity;
     use crate::lsp::encoding::{Position, Range};
     use crate::lsp::verdict::{CheckScope, ScopeKind, Verdict};
 
@@ -238,6 +244,15 @@ mod tests {
             "[callwake] complete: no new errors in a.rs (only this file, compiled with package \
              shop)\n  2 more, there before your edits\n"
         );
+        summary.limits = Some("only the syntax is checked".to_string());
+        let text = format_hook_report(&summary, 0, Path::new("a.rs"), None);
+        assert!(
+            text.ends_with("with package shop), and only the syntax is checked\n"),
+            "{text}"
+        );
+        summary.diagnostics = vec![item(DiagnosticSeverity::Error, "mismatched")];
+        let text = format_hook_report(&summary, 0, Path::new("a.rs"), None);
+        assert!(!text.contains("syntax"), "{text}");
     }
 
     #[test]

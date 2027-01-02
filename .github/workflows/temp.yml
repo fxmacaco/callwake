@@ -1,0 +1,59 @@
+name: Big projects (temporary)
+
+on:
+  push:
+    branches: [temp-big]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Tests (${{ matrix.os }})
+    if: contains(github.event.head_commit.message, 'all tests')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all-targets
+
+  probe:
+    name: Probe (${{ matrix.os }})
+    if: contains(github.event.head_commit.message, 'probe')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash big/probe.sh
+
+  big:
+    name: ${{ matrix.language }} (${{ matrix.os }})
+    if: "!contains(github.event.head_commit.message, 'probe')"
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix:
+        include: [{ os: ubuntu-24.04, language: swift }, { os: ubuntu-24.04, language: sorbet }, { os: ubuntu-24.04, language: others }, { os: ubuntu-24.04, language: more }, { os: ubuntu-24.04, language: scala }, { os: ubuntu-24.04, language: old1 }, { os: ubuntu-24.04, language: old2 }, { os: ubuntu-24.04, language: truth-first }, { os: ubuntu-24.04, language: truth-second }, { os: ubuntu-24.04, language: truth-third }, { os: ubuntu-24.04, language: truth-elixir }, { os: macos-15, language: old1 }, { os: macos-15, language: swift }]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: matrix.language == 'scalaloop'
+        run: python3 big/wire.py
+      - run: cargo build
+      - if: matrix.language == 'sorbet' || matrix.language == 'others'
+        run: |
+          ruby --version
+          sudo gem install --no-document sorbet sorbet-runtime minitest ruby-lsp rubocop bundler | tail -3
+      - run: |
+          swift --version 2>&1 | head -2; which sourcekit-lsp || xcrun --find sourcekit-lsp || true
+          bash big/run.sh ${{ matrix.language }}

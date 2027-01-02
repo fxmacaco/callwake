@@ -10,11 +10,15 @@ use serde::{Deserialize, Serialize};
 use crate::daemon::files::read_source_text;
 use crate::daemon::listing::{Entry, Gone, Listing};
 use crate::daemon::root::{
-    is_linked_worktree, is_source_in_output, leads_off_disk, off_disk_error, Language,
+    has_name, is_in_tool_dir, is_linked_worktree, is_source_in_output, leads_off_disk,
+    off_disk_error, Language,
 };
 use crate::error::{CallwakeError, Result};
 use crate::lsp::encoding::Position;
+use crate::lsp::profile::Refresh;
+use crate::lsp::ruby::SORBET_CONFIG;
 use crate::lsp::uri::path_to_uri;
+use crate::lsp::{dart, php};
 
 /// Default maximum number of documents kept open in one language server.
 pub const DEFAULT_MAX_OPEN_DOCUMENTS: usize = 128;
@@ -106,6 +110,15 @@ pub struct FileSnapshot {
     pub sent_at: Instant,
 }
 
+/// Why a server gets a new version of a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    Edit,
+    /// The content is the same. The new version makes the server look at other files again.
+    OtherFiles,
+    EditAndOtherFiles,
+}
+
 /// Action required to bring a language server's view of a file up to date with disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyncAction {
@@ -121,8 +134,7 @@ pub enum SyncAction {
         /// Where the content ends that `text` replaces.
         replaced_end: Position,
         text: String,
-        /// The content is the same. The new version makes the server look at other files again.
-        is_same: bool,
+        cause: Cause,
     },
     Unchanged {
         uri: String,
@@ -137,6 +149,8 @@ pub struct PendingSync {
     path: PathBuf,
     content: ContentId,
     end: Position,
+    /// When the file was read.
+    read_at: Instant,
 }
 
 impl PendingSync {
@@ -156,6 +170,20 @@ struct TrackedDocument {
     seen_changes: u64,
     /// Value of the use counter when the document was last requested.
     last_used: u64,
+    /// When the file was last read and had this content. `None` if the system has reported a change
+    /// since then.
+    read_at: Option<Instant>,
+}
+
+impl TrackedDocument {
+    /// Returns true if the file has to be read again to know what it contained at `since`. Without
+    /// that time, it always has to.
+    fn may_differ(&self, since: Option<Instant>) -> bool {
+        match (self.read_at, since) {
+            (Some(read_at), Some(since)) => read_at < since,
+            _ => true,
+        }
+    }
 }
 
 /// Tracks the content of open documents so the daemon emits `textDocument/didOpen` or
@@ -170,9 +198,13 @@ struct TrackedDocument {
 pub struct DocumentSyncState {
     documents: HashMap<PathBuf, TrackedDocument>,
     max_open: usize,
+    /// What the server needs to report on an open document again after others have changed.
+    refresh: Refresh,
     uses: u64,
     /// Number of times the server was told about changes of other files.
     changes: u64,
+    /// What that number was when it last got a document or another version of one.
+    changes_sent: u64,
     /// How many of these may affect diagnostics.
     edits: u64,
     /// Changed files that are not open and that the server has not read again yet.
@@ -183,7 +215,7 @@ pub struct DocumentSyncState {
 
 impl Default for DocumentSyncState {
     fn default() -> Self {
-        Self::with_max_open(DEFAULT_MAX_OPEN_DOCUMENTS)
+        Self::with_max_open(DEFAULT_MAX_OPEN_DOCUMENTS, Refresh::default())
     }
 }
 
@@ -192,12 +224,14 @@ impl DocumentSyncState {
         Self::default()
     }
 
-    pub fn with_max_open(max_open: usize) -> Self {
+    pub fn with_max_open(max_open: usize, refresh: Refresh) -> Self {
         Self {
             documents: HashMap::new(),
             max_open: max_open.max(1),
+            refresh,
             uses: 0,
             changes: 0,
+            changes_sent: 0,
             edits: 0,
             unread: BTreeSet::new(),
             first: None,
@@ -212,19 +246,20 @@ impl DocumentSyncState {
             return Err(off_disk_error(path));
         }
         let path = fs::canonicalize(path)?;
+        let read_at = Instant::now();
         let text = read_source_text(&path)?;
         let content = ContentId::of(&text);
         let end = Position::end_of(&text);
         let uri = path_to_uri(&path)?;
 
-        let tracked = self.documents.get(&path);
-        // These servers only report on a new version of a document for certain. Without one,
-        // there is no telling their old report from one that takes other files into account.
-        let outdated = !matches!(
-            language,
-            Language::TypeScript | Language::JavaScript | Language::Rust
-        ) && tracked.is_some_and(|doc| doc.seen_changes != self.changes);
-        let action = match tracked.map(|doc| doc.snapshot) {
+        // Most servers only report on a new version of a document for certain. Without one, there is
+        // no telling their old report from one that takes other files into account.
+        let outdated = match self.refresh {
+            Refresh::Nothing => false,
+            Refresh::NewVersionOfAny => self.changes_sent < self.changes && self.is_outdated(&path),
+            Refresh::NewVersion | Refresh::Reopen => self.is_outdated(&path),
+        };
+        let action = match self.documents.get(&path).map(|doc| doc.snapshot) {
             Some(prev) if prev.content == content && !outdated => SyncAction::Unchanged {
                 uri,
                 version: prev.version,
@@ -234,7 +269,11 @@ impl DocumentSyncState {
                 version: prev.version.saturating_add(1),
                 replaced_end: prev.end,
                 text,
-                is_same: prev.content == content,
+                cause: match (prev.content == content, self.is_outdated(&path)) {
+                    (true, _) => Cause::OtherFiles,
+                    (false, true) => Cause::EditAndOtherFiles,
+                    (false, false) => Cause::Edit,
+                },
             },
             None => SyncAction::Open {
                 uri,
@@ -249,7 +288,20 @@ impl DocumentSyncState {
             path,
             content,
             end,
+            read_at,
         })
+    }
+
+    /// Returns true if the document at `path` is open, and others have changed since it was sent.
+    fn is_outdated(&self, path: &Path) -> bool {
+        let document = self.documents.get(path);
+        document.is_some_and(|doc| doc.seen_changes != self.changes)
+    }
+
+    /// Returns true if the document at `path` has to be closed first, so that the server looks at it
+    /// again.
+    pub fn has_to_reopen(&self, path: &Path) -> bool {
+        self.refresh == Refresh::Reopen && self.is_outdated(path)
     }
 
     /// Records `pending` after its action was delivered and returns the current snapshot.
@@ -262,11 +314,13 @@ impl DocumentSyncState {
             SyncAction::Unchanged { version, .. } => {
                 if let Some(existing) = self.documents.get_mut(&pending.path) {
                     existing.last_used = self.uses;
+                    existing.read_at = Some(pending.read_at);
                     return existing.snapshot;
                 }
                 version
             }
         };
+        self.changes_sent = self.changes;
         let snapshot = FileSnapshot {
             content: pending.content,
             end: pending.end,
@@ -278,6 +332,7 @@ impl DocumentSyncState {
             snapshot,
             seen_changes: self.changes,
             last_used: self.uses,
+            read_at: Some(pending.read_at),
         };
         self.documents.insert(pending.path.clone(), document);
         snapshot
@@ -327,13 +382,36 @@ impl DocumentSyncState {
         self.unread.remove(path);
     }
 
-    /// Returns the open documents other than `requested` with the content the server has.
-    pub fn other_documents(&self, requested: &Path) -> Vec<(PathBuf, ContentId)> {
+    /// Returns the open documents other than `requested` with the content the server has. Those whose
+    /// files were read after `since` are left out.
+    pub fn other_documents(
+        &self,
+        requested: &Path,
+        since: Option<Instant>,
+    ) -> Vec<(PathBuf, ContentId)> {
         self.documents
             .iter()
-            .filter(|(path, _)| *path != requested)
+            .filter(|(path, doc)| *path != requested && doc.may_differ(since))
             .map(|(path, doc)| (path.clone(), doc.snapshot.content))
             .collect()
+    }
+
+    /// Records that the files of `documents` still had that content at `read_at`.
+    pub fn note_same(&mut self, documents: &[(PathBuf, ContentId)], read_at: Instant) {
+        for (path, content) in documents {
+            if let Some(doc) = self.documents.get_mut(path) {
+                if doc.snapshot.content == *content {
+                    doc.read_at = Some(read_at);
+                }
+            }
+        }
+    }
+
+    /// Records that the system has reported a change of the file at `path`.
+    pub fn note_event(&mut self, path: &Path) {
+        if let Some(doc) = self.documents.get_mut(path) {
+            doc.read_at = None;
+        }
     }
 
     /// Returns true if the server has the content of the file at `path` as an open document.
@@ -378,8 +456,9 @@ impl DocumentSyncState {
     }
 
     /// Returns tracked documents that no longer exist on disk. This includes those that a link has
-    /// replaced since, which may lead out of the workspace.
-    pub fn deleted_files(&self) -> Vec<PathBuf> {
+    /// replaced since, which may lead out of the workspace. Files that were read after `since` were
+    /// still there.
+    pub fn deleted_files(&self, since: Option<Instant>) -> Vec<PathBuf> {
         let is_deleted = |path: &Path| {
             leads_off_disk(path, path)
                 || match fs::canonicalize(path) {
@@ -388,9 +467,9 @@ impl DocumentSyncState {
                 }
         };
         self.documents
-            .keys()
-            .filter(|path| is_deleted(path))
-            .cloned()
+            .iter()
+            .filter(|(path, doc)| doc.may_differ(since) && is_deleted(path))
+            .map(|(path, _)| path.clone())
             .collect()
     }
 
@@ -419,7 +498,8 @@ pub fn changed_files(files: Vec<(PathBuf, ContentId)>) -> Vec<PathBuf> {
 struct PendingChanges {
     by_path: BTreeMap<PathBuf, NetChange>,
     capacity: usize,
-    overflowed: bool,
+    /// Why not all changes are known, if that is so.
+    overflowed: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -449,12 +529,12 @@ impl PendingChanges {
         Self {
             by_path: BTreeMap::new(),
             capacity,
-            overflowed: false,
+            overflowed: None,
         }
     }
 
     fn record(&mut self, path: PathBuf, change_type: FileChangeType) {
-        if self.overflowed {
+        if self.overflowed.is_some() {
             return;
         }
         let is_gone = change_type == FileChangeType::Deleted;
@@ -469,7 +549,7 @@ impl PendingChanges {
             };
             self.by_path.insert(path, change);
         } else {
-            self.overflow();
+            self.overflow("too many files changed to report them one by one");
         }
     }
 
@@ -491,10 +571,10 @@ impl PendingChanges {
         change.is_some_and(|change| change.is_end_reported)
     }
 
-    /// Records that some changes are not known.
-    fn overflow(&mut self) {
+    /// Records why some changes are not known.
+    fn overflow(&mut self, reason: &'static str) {
         // An incomplete list is useless, so do not keep the memory either.
-        self.overflowed = true;
+        self.overflowed.get_or_insert(reason);
         self.by_path = BTreeMap::new();
     }
 }
@@ -546,7 +626,7 @@ impl ChangeRecorder {
                 if path == self.root =>
             {
                 if self.root_id.is_none() || directory_id(&path) != self.root_id {
-                    lock(&self.pending).overflow();
+                    lock(&self.pending).overflow("the project directory was replaced");
                 }
             }
             DirectoryChange::Created(path) => self.on_created(path, false),
@@ -572,7 +652,9 @@ impl ChangeRecorder {
                     self.on_created(path, true);
                 }
             }
-            DirectoryChange::Lost => lock(&self.pending).overflow(),
+            DirectoryChange::Lost => {
+                lock(&self.pending).overflow("the operating system did not report all changes");
+            }
         }
     }
 
@@ -598,7 +680,7 @@ impl ChangeRecorder {
                 list_below(&self.root, &self.listing, &path, found, |file| {
                     let mut pending = lock(pending);
                     pending.record(file, FileChangeType::Created);
-                    !pending.overflowed
+                    pending.overflowed.is_none()
                 });
             }
             // Gone again, maybe with the directory it is in. The end of that will be reported, but
@@ -650,7 +732,9 @@ impl ChangeRecorder {
             }
             // Some platforms report the end of a directory twice.
             Gone::Unheard if is_repeated || is_below_gone || pending.is_end_reported(&path) => {}
-            Gone::Unheard | Gone::Unknown => pending.overflow(),
+            Gone::Unheard | Gone::Unknown => {
+                pending.overflow("a directory is gone, and it is not known what was in it");
+            }
         }
         if !is_output(&self.root, &path) {
             pending.record(path, FileChangeType::Deleted);
@@ -951,6 +1035,14 @@ impl WorkspaceWatcher {
             .collect()
     }
 
+    /// Returns true if `is_wanted` returns true for what happened to any path since the last call of
+    /// [`Self::drain_pending`].
+    pub fn has_pending(&self, is_wanted: impl Fn(&Path, FileChangeType) -> bool) -> bool {
+        let pending = lock(&self.pending);
+        let mut changes = pending.by_path.iter();
+        changes.any(|(path, change)| is_wanted(path, change.change_type()))
+    }
+
     /// Returns the source and configuration files that changed since the last call of
     /// [`Self::drain_pending`]. Other files, such as logs, do not affect any diagnostics.
     pub fn relevant_changes(&self, language: Language) -> Vec<PathBuf> {
@@ -962,10 +1054,10 @@ impl WorkspaceWatcher {
             .collect()
     }
 
-    /// Returns true once it is not known what changed: more paths than can be remembered, or some
+    /// Returns a reason once it is not known what changed: more paths than can be remembered, or some
     /// that the operating system did not report. The language server can then no longer be told and
     /// has to load the workspace again.
-    pub fn overflowed(&self) -> bool {
+    pub fn overflowed(&self) -> Option<&'static str> {
         lock(&self.pending).overflowed
     }
 }
@@ -1017,7 +1109,7 @@ fn watch_directory(
         for message in messages {
             // Never waits for the recorder, which may be waiting for the watcher.
             if sender.try_send(message).is_err() {
-                lock(&pending).overflow();
+                lock(&pending).overflow("files changed faster than they could be looked at");
             }
         }
     })?;
@@ -1030,7 +1122,7 @@ fn watch_directory(
                 .upgrade()
                 .map(|watcher| lock(&watcher).configure(notify::Config::default()));
             if matches!(answer, Some(Err(_))) {
-                lock(&pending).overflow();
+                lock(&pending).overflow("the operating system did not report all changes");
             }
         }));
     }
@@ -1069,6 +1161,13 @@ fn directory_changes(root: &Path, event: notify::Result<notify::Event>) -> Vec<D
 
     let event = match event {
         Ok(event) if !event.need_rescan() => event,
+        // macOS names the directory in which it has lost track, often that of a compiler.
+        Ok(event)
+            if !event.paths.is_empty()
+                && event.paths.iter().all(|path| is_in_ignored_dir(root, path)) =>
+        {
+            return Vec::new();
+        }
         // Among other things, the limit for watched directories was reached.
         _ => return vec![DirectoryChange::Lost],
     };
@@ -1107,6 +1206,108 @@ pub fn is_tsserver_config(path: &Path) -> bool {
     })
 }
 
+/// Returns true if a server for `language` may not read the changed file at `path` again, because
+/// something has given it the time of another change, like a program that restores it from a copy.
+/// These servers only look at a file if that time is another one than before.
+pub fn is_overlooked(path: &Path, language: Language) -> bool {
+    const USUAL_DELAY: Duration = Duration::from_secs(60);
+    let goes_by_time = matches!(language, Language::Go | Language::Java | Language::Kotlin);
+    let written = || fs::metadata(path).and_then(|found| found.modified()).ok();
+    let age = || written()?.elapsed().ok();
+    goes_by_time
+        && Language::from_path(path).is_ok_and(|own| own == language)
+        && age().is_some_and(|age| age > USUAL_DELAY)
+}
+
+/// Returns true if a server for `language` goes on with what it has read of the file at `path`, or
+/// only notices later that it was changed like this. It is started again then.
+pub fn outdates_server(path: &Path, change: FileChangeType, language: Language) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    let name = name.unwrap_or_default();
+    let is_any = |names: &[&str]| names.iter().any(|pattern| has_name(name, pattern));
+    match language.session_language() {
+        Language::TypeScript => is_tsserver_config(path),
+        Language::Svelte => {
+            is_tsserver_config(path) || name == "package.json" || name.starts_with("svelte.config.")
+        }
+        Language::Dart => is_any(&["pubspec.yaml", "pubspec_overrides.yaml", dart::OPTIONS_FILE]),
+        Language::Php => is_any(&[php::CONFIG_FILE, "composer.json", "composer.lock"]),
+        Language::Lua => is_any(&[".luarc.json", ".luarc.jsonc"]),
+        Language::Luau => {
+            // It keeps what it has once resolved a path to.
+            let is_module = matches!(
+                Language::from_path(path),
+                Ok(Language::Luau | Language::Lua)
+            );
+            (is_module && change != FileChangeType::Changed)
+                || is_any(&[
+                    ".luaurc",
+                    ".config.luau",
+                    "*.project.json",
+                    "sourcemap.json",
+                ])
+        }
+        Language::Elixir => {
+            let is_setting = path.parent().is_some_and(|dir| dir.ends_with("config"));
+            is_any(&["mix.exs", "mix.lock"]) || (is_setting && name.ends_with(".exs"))
+        }
+        Language::Swift => is_any(&["Package.swift", "compile_commands.json", "buildServer.json"]),
+        Language::Zig => is_any(&["build.zig", "build.zig.zon"]),
+        Language::Scala => {
+            // Metals writes `metals.sbt` itself.
+            (name != "metals.sbt" && is_any(SCALA_BUILD_FILES)) || is_in_sbt_build(path)
+        }
+        Language::Ruby => {
+            // Where Sorbet is set up, it takes the place of the other server.
+            path.ends_with(SORBET_CONFIG)
+                || is_any(&["Gemfile", "Gemfile.lock", ".rubocop.yml", "*.gemspec"])
+        }
+        // It is not told about what is gone, and goes on finding names there.
+        Language::Bash => {
+            change == FileChangeType::Deleted && is_usable_source(path, Language::Bash)
+        }
+        Language::Custom(custom) => custom.manifests.iter().any(|own| has_name(name, own)),
+        _ => false,
+    }
+}
+
+/// Files that say how a project in Scala is built.
+const SCALA_BUILD_FILES: &[&str] = &[
+    "*.sbt",
+    "build.properties",
+    "build.mill",
+    "build.sc",
+    "project.scala",
+    "pom.xml",
+    "*.gradle",
+    "*.gradle.kts",
+];
+
+/// Returns true for a source file that is part of an sbt build, such as `project/Dependencies.scala`.
+fn is_in_sbt_build(path: &Path) -> bool {
+    let dir = path.parent().filter(|dir| dir.ends_with("project"));
+    let is_source = path.extension().is_some_and(|name| name == "scala");
+    let begins = |dir: &Path| dir.with_file_name("build.sbt").is_file();
+    is_source && dir.is_some_and(|dir| dir.join("build.properties").is_file() || begins(dir))
+}
+
+/// Returns true for source files that one in `language` can use.
+fn is_usable_source(path: &Path, language: Language) -> bool {
+    let Ok(own) = Language::from_path(path) else {
+        return false;
+    };
+    let others: &[Language] = match language.session_language() {
+        Language::TypeScript | Language::Svelte => return own.is_script(),
+        Language::Go | Language::Cpp | Language::Swift | Language::Zig => {
+            &[Language::C, Language::Cpp]
+        }
+        Language::Scala => &[Language::Java, Language::Kotlin],
+        Language::Lua | Language::Luau => &[Language::Lua, Language::Luau],
+        _ => &[],
+    };
+    own.session_language() == language.session_language() || others.contains(&own)
+}
+
 /// Returns true if a change of the file may affect the diagnostics of a server for `language`.
 pub fn is_relevant(path: &Path, language: Language) -> bool {
     let extension = path.extension().and_then(|extension| extension.to_str());
@@ -1136,8 +1337,18 @@ pub fn is_relevant(path: &Path, language: Language) -> bool {
         let extensions = ["cs", "csproj", "sln", "slnx", "props", "targets"];
         return !is_generated && extension.is_some_and(|end| extensions.contains(&end));
     }
-    Language::from_path(path).is_ok()
-        || matches!(extension, Some("json" | "toml" | "cfg" | "mod" | "work"))
+    let is_config = match language {
+        Language::Dart | Language::Ruby => matches!(extension, Some("yaml" | "yml" | "lock")),
+        Language::Php => matches!(extension, Some("json" | "toml" | "lock")),
+        Language::Scala => matches!(extension, Some("sbt" | "sc" | "mill" | "properties")),
+        Language::Elixir => matches!(extension, Some("lock" | "eex" | "heex" | "leex")),
+        // The rest says nothing that their servers look at, or makes them start again.
+        Language::Bash | Language::PowerShell | Language::Swift | Language::Zig => false,
+        _ => matches!(extension, Some("json" | "toml" | "cfg" | "mod" | "work")),
+    };
+    is_config
+        || is_usable_source(path, language)
+        || outdates_server(path, FileChangeType::Changed, language)
 }
 
 /// Returns true for files in directories that belong to dependencies and tools.
@@ -1155,7 +1366,7 @@ fn is_in_ignored_dir(root: &Path, path: &Path) -> bool {
         ".next",
         ".gradle",
     ];
-    has_dir(root, path, IGNORED_DIRS)
+    has_dir(root, path, IGNORED_DIRS) || is_in_tool_dir(root, path)
 }
 
 /// Returns true if the files in `dir` are left out of what is watched in `root`, or only some count.
@@ -1210,7 +1421,7 @@ mod tests {
             let file = root.join(name);
             fs::write(&file, "").unwrap();
             all.extend(changes_until(watcher, |changes| {
-                changes.contains_key(&file) || watcher.overflowed()
+                changes.contains_key(&file) || watcher.overflowed().is_some()
             }));
         }
         all
@@ -1268,13 +1479,41 @@ mod tests {
         let seen = std::cell::Cell::new(0);
         let changes = changes_until(&watcher, |changes| {
             seen.set(changes.len());
-            changes.len() == FILES || watcher.overflowed()
+            changes.len() == FILES || watcher.overflowed().is_some()
         });
         assert!(
-            changes.len() == FILES || watcher.overflowed(),
+            changes.len() == FILES || watcher.overflowed().is_some(),
             "{} of {FILES} changes are unknown",
             FILES - changes.len()
         );
+    }
+
+    /// A compiler writes that many files at once. The network has no such buffer.
+    #[cfg(windows)]
+    #[test]
+    fn the_output_of_a_compiler_is_no_reason_to_start_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let output = root.join("target/classes/com/example/shop");
+        fs::create_dir_all(&output).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        let watcher = WorkspaceWatcher::watch(&root).unwrap();
+        {
+            // Keeps the watcher from getting on, like a busy machine.
+            let _pending = lock(&watcher.pending);
+            fs::write(root.join("src/first.ts"), "").unwrap();
+            for i in 0..2000 {
+                let name = format!("ShoppingCartRepository$Implementation{i}.class");
+                fs::write(output.join(name), "").unwrap();
+            }
+            fs::write(root.join("src/last.ts"), "").unwrap();
+        }
+        let last = root.join("src/last.ts");
+        let changes = changes_until(&watcher, |changes| {
+            changes.contains_key(&last) || watcher.overflowed().is_some()
+        });
+        assert_eq!(watcher.overflowed(), None);
+        assert!(changes.contains_key(&root.join("src/first.ts")));
     }
 
     #[test]
@@ -1310,12 +1549,12 @@ mod tests {
         let moved = root.join("lib").join("deep").join("a.ts");
         let changes = changes_until(&watcher, |changes| changes.contains_key(&moved));
         assert_eq!(changes.get(&moved), Some(&FileChangeType::Created));
-        assert!(!watcher.overflowed());
+        assert!(watcher.overflowed().is_none());
 
         fs::rename(root.join("lib"), &source).unwrap();
         let changes = changes_until(&watcher, |changes| changes.contains_key(&moved));
         assert_eq!(changes.get(&moved), Some(&FileChangeType::Deleted));
-        assert!(!watcher.overflowed());
+        assert!(watcher.overflowed().is_none());
     }
 
     /// Lets `act` move directories out of a watched one that contains `files`, and returns the
@@ -1336,7 +1575,7 @@ mod tests {
         let watcher = WorkspaceWatcher::watch(&root).unwrap();
         act(&root, elsewhere.path());
         let changes = changes_so_far(&watcher, &root);
-        if watcher.overflowed() {
+        if watcher.overflowed().is_some() {
             return Vec::new();
         }
         let is_known = |path: &PathBuf| changes.get(path) == Some(&FileChangeType::Deleted);
@@ -1424,7 +1663,7 @@ mod tests {
                     }
                     let case = format!("{existing}, {exists_after}, {modified}");
                     let pending = lock(&recorder.pending);
-                    assert!(!pending.overflowed, "{case}");
+                    assert!(pending.overflowed.is_none(), "{case}");
                     assert_eq!(pending.is_gone(&file), !exists_after, "{case}");
                     drop(pending);
                     // Told apart from then on, too.
@@ -1433,7 +1672,10 @@ mod tests {
                         recorder.on_change(FileGone(file.clone()));
                     }
                     let pending = lock(&recorder.pending);
-                    assert!(!pending.overflowed && pending.is_gone(&file), "{case}");
+                    assert!(
+                        pending.overflowed.is_none() && pending.is_gone(&file),
+                        "{case}"
+                    );
                 }
             }
         }
@@ -1487,7 +1729,7 @@ mod tests {
                 recorder.on_change(Gone(lib));
                 let pending = lock(&recorder.pending);
                 let case = format!("existing {existing}, drains {drains}, new {is_new_dir}");
-                assert!(!pending.overflowed, "{case}");
+                assert!(pending.overflowed.is_none(), "{case}");
                 assert!(pending.is_gone(&file), "{case}: {:?}", pending.by_path);
             }
         }
@@ -1545,7 +1787,7 @@ mod tests {
                             .or(told);
                     }
                 }
-                let is_unknown = lock(&recorder.pending).overflowed;
+                let is_unknown = lock(&recorder.pending).overflowed.is_some();
                 if !is_unknown && told != Some(FileChangeType::Deleted) {
                     wrong.push((existing, order, told_after, told));
                 }
@@ -1610,7 +1852,7 @@ mod tests {
                 "{order:?}, deleted {is_deleted}, new {is_new}, told {is_told}, twice {is_twice}"
             );
             let mut pending = lock(&recorder.pending);
-            assert!(!pending.overflowed, "{case}");
+            assert!(pending.overflowed.is_none(), "{case}");
             told.extend(std::mem::take(&mut pending.by_path));
             assert!(told[&file].is_gone, "{case}");
         }
@@ -1635,7 +1877,7 @@ mod tests {
             }
             recorder.on_change(Created(root.join(path)));
             recorder.on_change(Gone(lib.clone()));
-            assert!(lock(&recorder.pending).overflowed, "{path}");
+            assert!(lock(&recorder.pending).overflowed.is_some(), "{path}");
         }
     }
 
@@ -1655,7 +1897,7 @@ mod tests {
             recorder.on_change(Created(root.join(file)));
             recorder.on_change(Gone(root.join(dir)));
             let pending = lock(&recorder.pending);
-            assert!(!pending.overflowed, "{dir}");
+            assert!(pending.overflowed.is_none(), "{dir}");
             let file = pending.by_path.get(&root.join(file));
             assert!(file.is_none(), "{dir}: {file:?}");
         }
@@ -1671,7 +1913,7 @@ mod tests {
         recorder.on_change(DirectoryChange::Created(root.clone()));
         recorder.on_change(DirectoryChange::Changed(root.clone()));
         let pending = lock(&recorder.pending);
-        assert!(!pending.overflowed);
+        assert!(pending.overflowed.is_none());
         assert!(pending.by_path.is_empty(), "{:?}", pending.by_path);
     }
 
@@ -1688,15 +1930,15 @@ mod tests {
         for path in ["moved", "dist/moved.map"].map(|path| root.join(path)) {
             recorder.on_change(FileGone(path.clone()));
             recorder.on_change(Gone(path.clone()));
-            assert!(!lock(&recorder.pending).overflowed, "{path:?}");
+            assert!(lock(&recorder.pending).overflowed.is_none(), "{path:?}");
         }
         recorder.on_change(Gone(root.join("dist/assets")));
         recorder.on_change(Gone(root.join("dist/assets")));
-        assert!(!lock(&recorder.pending).overflowed);
+        assert!(lock(&recorder.pending).overflowed.is_none());
         // Something else was there in between.
         recorder.on_change(Created(root.join("dist/other")));
         recorder.on_change(Gone(root.join("dist/assets")));
-        assert!(lock(&recorder.pending).overflowed);
+        assert!(lock(&recorder.pending).overflowed.is_some());
     }
 
     /// Like inotify, which is told to watch a directory once that has been reported.
@@ -1725,7 +1967,7 @@ mod tests {
         assert!(change.is_some_and(|change| !change.is_gone), "{change:?}");
         recorder.on_change(DirectoryChange::Gone(lib));
         let pending = lock(&recorder.pending);
-        assert!(!pending.overflowed);
+        assert!(pending.overflowed.is_none());
         assert!(pending.is_gone(&file));
     }
 
@@ -1740,7 +1982,7 @@ mod tests {
         let mut recorder = recorder_that_watches_late(&root, || {});
         recorder.on_change(Created(lib.clone()));
         recorder.on_change(Gone(lib.clone()));
-        assert!(lock(&recorder.pending).overflowed);
+        assert!(lock(&recorder.pending).overflowed.is_some());
 
         // Gone before it was watched.
         fs::create_dir(&lib).unwrap();
@@ -1749,7 +1991,7 @@ mod tests {
             recorder_that_watches_late(&root, move || fs::remove_dir(&watched).unwrap());
         recorder.on_change(Created(lib.clone()));
         recorder.on_change(Gone(lib));
-        assert!(lock(&recorder.pending).overflowed);
+        assert!(lock(&recorder.pending).overflowed.is_some());
 
         // Files have no contents that could be missed, however fast they come and go.
         let mut recorder = recorder_that_watches_late(&root, || {});
@@ -1757,7 +1999,7 @@ mod tests {
         recorder.on_change(Gone(old));
         recorder.on_change(Created(moved.clone()));
         recorder.on_change(FileGone(moved));
-        assert!(!lock(&recorder.pending).overflowed);
+        assert!(lock(&recorder.pending).overflowed.is_none());
     }
 
     #[cfg(unix)]
@@ -1770,7 +2012,26 @@ mod tests {
         fs::rename(&root, root.with_extension("old")).unwrap();
         fs::create_dir(&root).unwrap();
         recorder.on_change(DirectoryChange::Created(root));
-        assert!(lock(&recorder.pending).overflowed);
+        assert!(lock(&recorder.pending).overflowed.is_some());
+    }
+
+    #[test]
+    fn files_that_keep_an_old_date_are_told_from_usual_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, age, language, expected) in [
+            ("price.go", 0, Language::Go, false),
+            ("old.go", 3600, Language::Go, true),
+            ("Old.java", 3600, Language::Java, true),
+            ("notes.txt", 3600, Language::Go, false),
+            ("old.ts", 3600, Language::TypeScript, false),
+        ] {
+            let path = tmp.path().join(name);
+            let file = fs::File::create(&path).unwrap();
+            let written = std::time::SystemTime::now() - Duration::from_secs(age);
+            file.set_modified(written).unwrap();
+            assert_eq!(is_overlooked(&path, language), expected, "{name}");
+        }
+        assert!(!is_overlooked(&tmp.path().join("gone.go"), Language::Go));
     }
 
     #[cfg(unix)]
@@ -1794,6 +2055,26 @@ mod tests {
         .collect();
         let expected = [DirectoryChange::Gone(old), DirectoryChange::Created(new)];
         assert_eq!(changes, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_lost_in_the_output_of_a_compiler_does_not_matter() {
+        use notify::event::{Event, EventKind, Flag};
+        for (paths, is_lost) in [
+            (&["/r/.bloop"][..], false),
+            (&["/r/target/classes", "/r/node_modules/a"], false),
+            (&["/r/target/classes", "/r/src"], true),
+            (&["/r"], true),
+            (&["/"], true),
+            (&[], true),
+        ] {
+            let mut event = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+            event.paths = paths.iter().map(PathBuf::from).collect();
+            let changes = directory_changes(Path::new("/r"), Ok(event));
+            assert_eq!(changes == [DirectoryChange::Lost], is_lost, "{paths:?}");
+            assert_eq!(changes.is_empty(), !is_lost, "{paths:?}");
+        }
     }
 
     /// Or else tools that work with temporary files would make servers start over all the time.
@@ -1830,7 +2111,7 @@ mod tests {
                     is_seen(dir.join("deep/lock")) && is_seen(dir.with_extension("moved"))
                 })
             {
-                assert!(Instant::now() < deadline && !watcher.overflowed());
+                assert!(Instant::now() < deadline && watcher.overflowed().is_none());
                 std::thread::sleep(Duration::from_millis(10));
             }
             // They may have been found in a new directory and still be reported on their own.
@@ -1848,7 +2129,7 @@ mod tests {
             fs::remove_dir_all(root.join(dir)).unwrap();
         }
         let changes = changes_so_far(&watcher, &root);
-        assert!(!watcher.overflowed());
+        assert!(watcher.overflowed().is_none());
         let deleted = |path: &str| changes.get(&root.join(path)) == Some(&FileChangeType::Deleted);
         assert!(deleted("old/deep/index.js"));
         // Of no concern, but harmless. macOS may report it after the end of `trees`, when nobody knows
@@ -1905,7 +2186,7 @@ mod tests {
         let file = tmp.path().join("sample.rs");
         fs::write(&file, "fn main() {}\n").unwrap();
 
-        let mut sync = DocumentSyncState::new();
+        let mut sync = DocumentSyncState::with_max_open(9, Refresh::Nothing);
         let first = sync.diff_file(&file, Language::Rust).unwrap();
         assert!(matches!(first.action, SyncAction::Open { version: 1, .. }));
         let opened = sync.commit(&first, 7);
@@ -1941,7 +2222,7 @@ mod tests {
         };
         let (a, b, c) = (file("a.rs"), file("b.rs"), file("c.rs"));
 
-        let mut sync = DocumentSyncState::with_max_open(2);
+        let mut sync = DocumentSyncState::with_max_open(2, Refresh::Nothing);
         for path in [&a, &b, &a] {
             let pending = sync.diff_file(path, Language::Rust).unwrap();
             assert!(sync.excess_documents(&pending).is_empty());
@@ -1992,12 +2273,12 @@ mod tests {
             pending.record(PathBuf::from("b.rs"), FileChangeType::Changed);
         }
         assert_eq!(pending.by_path.len(), 2);
-        assert!(!pending.overflowed);
+        assert!(pending.overflowed.is_none());
 
         for i in 0..100 {
             pending.record(PathBuf::from(format!("{i}.rs")), FileChangeType::Changed);
         }
-        assert!(pending.overflowed);
+        assert!(pending.overflowed.is_some());
         assert!(pending.by_path.is_empty());
     }
 
@@ -2023,7 +2304,7 @@ mod tests {
         for i in 0..20 {
             fs::write(root.join(format!("{i}.rs")), "").unwrap();
         }
-        wait_for("overflow", &mut || watcher.overflowed());
+        wait_for("overflow", &mut || watcher.overflowed().is_some());
         assert!(watcher.drain_pending().is_empty());
     }
 
@@ -2046,7 +2327,10 @@ mod tests {
         let lost = sync.diff_file(&file, Language::Rust).unwrap();
         let retried = sync.diff_file(&file, Language::Rust).unwrap();
         assert!(matches!(lost.action, SyncAction::Change { version: 2, .. }));
-        assert_eq!(lost, retried);
+        assert_eq!(
+            (lost.action, lost.content, lost.end),
+            (retried.action, retried.content, retried.end)
+        );
     }
 
     #[test]
@@ -2088,8 +2372,9 @@ mod tests {
             let open = sync.diff_file(file, Language::Python).unwrap();
             sync.commit(&open, 0);
         }
-        let outdated =
-            |sync: &DocumentSyncState, except: &Path| changed_files(sync.other_documents(except));
+        let outdated = |sync: &DocumentSyncState, except: &Path| {
+            changed_files(sync.other_documents(except, None))
+        };
         assert!(outdated(&sync, &a).is_empty());
         assert!(sync.is_synced(&b));
 
@@ -2099,17 +2384,150 @@ mod tests {
         assert!(!sync.is_synced(&b));
 
         // The file itself is the same, but the report on it may not be.
+        let cause = |sync: &DocumentSyncState, file: &Path| {
+            let found = sync.diff_file(file, Language::Python).unwrap();
+            match found.action {
+                SyncAction::Change {
+                    version: 2, cause, ..
+                } => Some(cause),
+                _ => None,
+            }
+        };
+        assert_eq!(cause(&sync, &b), Some(Cause::Edit));
         sync.note_change();
         let again = sync.diff_file(&a, Language::Python).unwrap();
-        assert!(matches!(
-            again.action,
-            SyncAction::Change { version: 2, .. }
-        ));
-        let other = sync.diff_file(&a, Language::TypeScript).unwrap();
+        assert_eq!(cause(&sync, &a), Some(Cause::OtherFiles));
+        assert_eq!(cause(&sync, &b), Some(Cause::EditAndOtherFiles));
+        assert!(!sync.has_to_reopen(&a));
+        sync.refresh = Refresh::Reopen;
+        assert!(sync.has_to_reopen(&a));
+        // Some servers look at the other files on their own.
+        sync.refresh = Refresh::Nothing;
+        let other = sync.diff_file(&a, Language::Python).unwrap();
         assert!(matches!(other.action, SyncAction::Unchanged { .. }));
+        // Others look at all files as soon as they get any document.
+        sync.refresh = Refresh::NewVersionOfAny;
+        let first = sync.diff_file(&a, Language::Python).unwrap();
+        assert!(matches!(first.action, SyncAction::Change { .. }));
+        let changed = sync.diff_file(&b, Language::Python).unwrap();
+        sync.commit(&changed, 0);
+        let other = sync.diff_file(&a, Language::Python).unwrap();
+        assert!(matches!(other.action, SyncAction::Unchanged { .. }));
+        sync.refresh = Refresh::NewVersion;
         sync.commit(&again, 0);
         let settled = sync.diff_file(&a, Language::Python).unwrap();
         assert!(matches!(settled.action, SyncAction::Unchanged { .. }));
+    }
+
+    #[test]
+    fn servers_start_again_if_they_would_not_notice_a_change() {
+        use FileChangeType::{Changed, Created, Deleted};
+        let cases = [
+            ("tsconfig.build.json", Changed, Language::TypeScript, true),
+            ("package.json", Changed, Language::TypeScript, false),
+            ("svelte.config.js", Changed, Language::Svelte, true),
+            ("pubspec.yaml", Changed, Language::Dart, true),
+            ("analysis_options.yaml", Changed, Language::Dart, true),
+            ("composer.json", Changed, Language::Php, true),
+            (".luarc.json", Changed, Language::Lua, true),
+            ("a.lua", Created, Language::Lua, false),
+            ("a.luau", Changed, Language::Luau, false),
+            ("a.luau", Created, Language::Luau, true),
+            ("a.lua", Deleted, Language::Luau, true),
+            ("default.project.json", Changed, Language::Luau, true),
+            ("mix.exs", Changed, Language::Elixir, true),
+            ("config/dev.exs", Changed, Language::Elixir, true),
+            ("test/a_test.exs", Changed, Language::Elixir, false),
+            ("build.zig", Changed, Language::Zig, true),
+            ("build.sbt", Changed, Language::Scala, true),
+            ("project/plugins.sbt", Changed, Language::Scala, true),
+            ("project/metals.sbt", Changed, Language::Scala, false),
+            ("project/Shop.scala", Changed, Language::Scala, false),
+            ("pom.xml", Changed, Language::Scala, true),
+            ("app/build.gradle.kts", Changed, Language::Scala, true),
+            ("shop.gemspec", Changed, Language::Ruby, true),
+            ("a.sh", Changed, Language::Bash, false),
+            ("a.sh", Deleted, Language::Bash, true),
+            ("a.ps1", Deleted, Language::PowerShell, false),
+            ("Package.swift", Changed, Language::Swift, true),
+        ];
+        for (name, change, language, expected) in cases {
+            let path = Path::new("/project").join(name);
+            let found = outdates_server(&path, change, language);
+            assert_eq!(found, expected, "{name} {change:?} {language:?}");
+            // Nobody would look at a change that is not relevant.
+            assert!(!found || is_relevant(&path, language), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_files_that_a_server_looks_at_are_relevant() {
+        let cases = [
+            ("a.vue", Language::TypeScript, true),
+            ("a.svelte", Language::TypeScript, true),
+            ("a.ts", Language::Svelte, true),
+            ("a.py", Language::TypeScript, false),
+            ("a.dart", Language::Dart, true),
+            ("pubspec.lock", Language::Dart, true),
+            ("a.json", Language::Dart, false),
+            ("a.php", Language::Php, true),
+            ("phpantom.toml", Language::Php, true),
+            ("a.lua", Language::Luau, true),
+            ("a.luau", Language::Lua, true),
+            ("a.html.heex", Language::Elixir, true),
+            ("a.java", Language::Scala, true),
+            ("a.scala", Language::Java, false),
+            ("a.c", Language::Zig, true),
+            ("a.zig", Language::C, false),
+            ("a.sh", Language::Bash, true),
+            ("a.json", Language::Bash, false),
+            ("a.psm1", Language::PowerShell, true),
+            ("Gemfile.lock", Language::Ruby, true),
+            ("sorbet/config", Language::Ruby, true),
+            ("lib/config", Language::Ruby, false),
+        ];
+        for (name, language, expected) in cases {
+            let found = is_relevant(&Path::new("/project").join(name), language);
+            assert_eq!(found, expected, "{name} {language:?}");
+        }
+    }
+
+    #[test]
+    fn files_are_read_once_for_requests_that_belong_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let (a, b) = (root.join("a.py"), root.join("b.py"));
+        let started = Instant::now();
+        let mut sync = DocumentSyncState::new();
+        for file in [&a, &b] {
+            fs::write(file, "x = 1\n").unwrap();
+            let open = sync.diff_file(file, Language::Python).unwrap();
+            sync.commit(&open, 0);
+        }
+        assert!(sync.other_documents(&a, Some(started)).is_empty());
+        assert_eq!(sync.other_documents(&a, None).len(), 1);
+
+        // The next command does not know what has happened since.
+        std::thread::sleep(Duration::from_millis(2));
+        let next = Instant::now();
+        let others = sync.other_documents(&a, Some(next));
+        assert_eq!(others.len(), 1);
+        sync.note_same(&others, Instant::now());
+        assert!(sync.other_documents(&a, Some(next)).is_empty());
+
+        // What the system reports in the meantime counts at once.
+        fs::remove_file(&b).unwrap();
+        assert!(sync.deleted_files(Some(next)).is_empty());
+        sync.note_event(&b);
+        assert_eq!(sync.other_documents(&a, Some(next)).len(), 1);
+        assert_eq!(sync.deleted_files(Some(next)), std::slice::from_ref(&b));
+
+        // Another content than the one that was compared was sent in the meantime.
+        let [(path, content)] = <[_; 1]>::try_from(others).unwrap();
+        let other = ContentId::of("x = 2\n");
+        assert_ne!(content, other);
+        sync.note_same(&[(path, other)], Instant::now());
+        assert_eq!(sync.other_documents(&a, Some(next)).len(), 1);
     }
 
     #[test]
@@ -2139,7 +2557,7 @@ mod tests {
         assert!(!sync.is_current(&a, &opened[0]));
         assert!(sync.is_current(&b, &opened[1]));
         assert_eq!(
-            changed_files(sync.other_documents(&b)),
+            changed_files(sync.other_documents(&b, None)),
             std::slice::from_ref(&a)
         );
         let change = sync.diff_file(&a, Language::TypeScript).unwrap();
@@ -2204,10 +2622,10 @@ mod tests {
         let mut sync = DocumentSyncState::new();
         let open = sync.diff_file(&file, Language::Rust).unwrap();
         sync.commit(&open, 0);
-        assert!(sync.deleted_files().is_empty());
+        assert!(sync.deleted_files(None).is_empty());
 
         fs::remove_file(&file).unwrap();
-        let deleted = sync.deleted_files();
+        let deleted = sync.deleted_files(None);
         assert_eq!(deleted.len(), 1);
         sync.forget(&deleted[0]);
         assert_eq!(sync.tracked_count(), 0);
@@ -2224,10 +2642,10 @@ mod tests {
         let mut sync = DocumentSyncState::new();
         let open = sync.diff_file(&src.join("a.py"), Language::Python).unwrap();
         sync.commit(&open, 0);
-        assert!(sync.deleted_files().is_empty());
+        assert!(sync.deleted_files(None).is_empty());
 
         fs::remove_dir_all(&src).unwrap();
         assert!(crate::daemon::root::tests::link_dir(&outside, &src));
-        assert_eq!(sync.deleted_files().len(), 1);
+        assert_eq!(sync.deleted_files(None).len(), 1);
     }
 }

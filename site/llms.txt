@@ -1,6 +1,6 @@
 # Callwake
 
-> One Rust binary that keeps language servers running between calls: a persistent LSP daemon, an MCP server with nine tools, and a CLI. It gives AI coding agents and editors diagnostics, references, callers, safe renames, moves and deletions, corrected imports, reviews of uncommitted changes, affected tests, unused code, types, outlines and maps of a project for TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, C#, C and C++, using language servers installed on the machine. Version 1.2.1, MIT license.
+> One Rust binary that keeps language servers running between calls: a persistent LSP daemon, an MCP server with nine tools, and a CLI. It gives AI coding agents and editors diagnostics, references, callers, safe renames, moves and deletions, corrected imports, reviews of uncommitted changes, affected tests, unused code, types, outlines and maps of a project for TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, C#, C, C++, Dart, PHP, Vue, Svelte, Lua, Luau, Elixir, Swift, Zig, Scala, Ruby, PowerShell and Bash, and any other language with a server that the user names, using language servers installed on the machine. Version 1.3.0, MIT license.
 
 ## Install
 
@@ -8,7 +8,7 @@
 - macOS and Linux: `curl -fsSL https://raw.githubusercontent.com/fxmacaco/callwake/main/install.sh | sh`
 - From a checkout of https://github.com/fxmacaco/callwake: `cargo install --path . --locked` (Rust 1.91 or newer)
 
-Both scripts start `callwake setup` at the end, unless `CALLWAKE_NO_SETUP=1` is set. `CALLWAKE_INSTALL_DIR` and `CALLWAKE_VERSION` choose another directory or release. Run it again in the directory with your projects at any time. It lists the language servers they need, asks, and installs what is missing. It also sets up detected MCP clients. `callwake doctor` shows what was found and the state of the daemon. No configuration file is needed.
+Both scripts start `callwake setup` at the end, unless `CALLWAKE_NO_SETUP=1` is set. `CALLWAKE_INSTALL_DIR` and `CALLWAKE_VERSION` choose another directory or release. Run it again in the directory with your projects at any time. It lists the language servers they need, asks, and installs what is missing. It also sets up detected MCP clients: Claude Code, Codex, Antigravity, Gemini CLI, Cursor and VS Code. `callwake doctor` shows what was found and the state of the daemon. No configuration file is needed.
 
 ## MCP configuration (stdio)
 
@@ -27,7 +27,7 @@ The schema of all nine tools is 2,110 characters, about 528 tokens. Options that
 
 ## MCP tools
 
-- `check`: diagnostics, errors first, up to 20, and a line with the status and the scope of the result. Only `complete` without errors means clean. Arguments: `path` (optional file or directory, default is the working directory) `dependents` (also check the files that import it), `fix` (first add missing imports and remove unused ones), `hints`* (also list hints, such as unused variables) and `undo`*.
+- `check`: diagnostics, errors first, up to 20, and a line with the status and the scope of the result. Only `complete` without errors means clean. A `note` line says what was not looked for, for example types in Bash. Arguments: `path` (optional file or directory, default is the working directory) `dependents` (also check the files that import it), `fix` (first add missing imports and remove unused ones), `hints`* (also list hints, such as unused variables) and `undo`*.
 - `impact`: references to a symbol, counted per file, production code first, then call sites (30 by default). Arguments: `file`, `symbol`, and optionally `depth` (a tree of who calls it, who calls those, and so on), `summary_only`*, `path_filter`*, `exclude`*, `limit`*, `offset`*. Here and in the other tools, `file` can name a line, such as `src/cart.ts:12`.
 - `rename`: rename a symbol in the whole project, or without `symbol`, move the file to the path `new_name` and update what imports it. Undone if the changed files or those that depend on them have new errors. Arguments: `file`, `new_name`, and optionally `symbol`, `dry_run`*. `undo`* takes back the last rename, move, deletion or correction of imports.
 - `delete`: delete a function or type with its comments, if nothing uses it. Otherwise, it lists the users. Arguments: `file`, `symbol`, and optionally `dry_run`*, `undo`*.
@@ -58,7 +58,7 @@ The schema of all nine tools is 2,110 characters, about 528 tokens. Options that
 - `callwake install [--dry-run]`: set up detected MCP clients, or only preview the changes. `callwake install --print-config json|toml` prints a configuration snippet for any other client
 - `callwake hook --file <path>`: post-edit check, always states its status and lists the errors of the file
 - `callwake hook --claude`: the same as a hook of Claude Code, which also keeps it from finishing while files that it changed, or that depend on them, have errors that were not there before, and gives it an outline before it reads a huge file. `callwake install --client claude --with-hook` sets it up
-- `callwake bench`, `callwake stats`, `callwake ui` (127.0.0.1:4747), `callwake update [--check]`
+- `callwake bench`, `callwake stats`, `callwake ui` (127.0.0.1:4747), `callwake update [--check]`, which only installs releases with a proof that this repository has built them
 
 `check`, `impact`, `rename`, `move`, `delete`, `undo`, `tests`, `review`, `map`, `find`, `callers`, `unused`, `context`, `outline`, `doctor`, `status`, `stop`, `bench` and `stats` accept `--json`.
 
@@ -74,6 +74,16 @@ Exit codes: 0 success, 1 error or a check that is `unavailable`, 2 invalid argum
 - Kotlin: `kotlin-lsp`, only in projects that the user trusts
 - C#: `roslyn-language-server`, `csharp-ls`, only in projects that the user trusts
 - C, C++: `clangd`
+- Dart, Flutter: `dart`
+- PHP: `phpantom_lsp`
+- Vue: the TypeScript server with the plugin of Vue, only in projects that the user trusts
+- Svelte: `svelte-language-server`
+- Lua: `lua-language-server`. Luau and Roblox: `luau-lsp`
+- Elixir: `expert`. Swift: `sourcekit-lsp`. Scala: `metals`. All three only in projects that the user trusts
+- Zig: `zls`, and `zig` for `check`, completely only in projects that the user trusts
+- Ruby: `sorbet` if the project uses it, otherwise `ruby-lsp`, which only knows syntax and style. Only in projects that the user trusts
+- PowerShell: PowerShell Editor Services and PSScriptAnalyzer. Bash: `bash-language-server` and `shellcheck`. Neither knows types
+- Any other: `[languages.<name>]` in the user's own `config.toml` names the extensions and the command of its server
 
 ## Benchmarks
 
@@ -86,11 +96,11 @@ Measured before the project was called Callwake.
 - Check after an edit, `honojs/hono` at `4e045df`: `tsc --noEmit -p tsconfig.build.json` 1.60 s, `callwake check src/context.ts` 140.6 ms. 11.4x faster. Medians, measured with 0.7.0 on Windows 11.
 - Check after an edit, `fastapi/fastapi` at `1144dfe`, measured again with 0.7.0 on Windows 11: 8.88 s and 1.69 s. 5.3x faster.
 - Rust: an incremental `cargo check` is faster than Callwake after an edit, 1.61 s against 2.38 s in this repository. Measured with 0.7.0 on Windows 11.
-- Binary: about 3.4 MB (Windows x64, 1.2.1). Tests: 630 passing on Windows.
+- Binary: about @SIZE@ MB (Windows x64, 1.3.0). Tests: @TESTS@ passing on Windows.
 
 ## Compared with real compilers
 
-`scripts/truth-harness.mjs` writes 140 kinds of errors into small projects in eight languages, asks Callwake at once and compares the answer with `cargo check`, `tsc`, `pyright`, `go build`, Gradle, `dotnet build` and `g++`. In the runs for 1.2.1 (C# and Kotlin: 1.2.0), no error was missed and working code never led to an alarm. In copies of five real projects in Python, Java, Rust and C++, 147 errors were planted at random. The compilers rejected 125 of them, and Callwake reported all 125. TypeScript, Go, C# and Kotlin were only compared in small projects.
+`scripts/truth-harness.mjs` writes @KINDS@ kinds of errors into small projects in 22 languages, asks Callwake at once and compares the answer with the compiler or official checker of each, such as `cargo check`, `tsc`, `pyright`, `go build`, Gradle, `dotnet build`, `dart analyze`, PHPStan, `swift build` and `mix compile`. In the runs for 1.3.0, no error was missed and working code never led to an alarm. Every command was also tried in a large generated project for each language. In copies of five real projects in Python, Java, Rust and C++, 147 errors were planted at random. The compilers rejected 125 of them, and Callwake reported all 125. The other languages were only compared in small projects.
 
 macOS reports changes of files out of order and sometimes twice. Directories were moved, renamed and deleted there 5,903 times right after they had been created, and no deleted file was taken for one that is still there. Before 1.2.1, that happened in 333 of 5,898 rounds.
 

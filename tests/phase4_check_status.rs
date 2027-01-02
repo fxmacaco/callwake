@@ -15,7 +15,9 @@ use callwake::lsp::diagnostics::DiagnosticsSummary;
 use callwake::lsp::verdict::CheckStatus;
 use callwake::tools::check::format_check_text;
 use serde_json::{json, Value};
-use support::{context_of, edit_of, run_claude_hook, wait_until, Cli, Daemon, Mcp, Workspace};
+use support::{
+    context_of, edit_of, install_server, run_claude_hook, wait_until, Cli, Daemon, Mcp, Workspace,
+};
 use tempfile::TempDir;
 
 const TESTS: &[(&str, fn())] = &[
@@ -135,6 +137,22 @@ const TESTS: &[(&str, fn())] = &[
     (
         "rename_changes_all_files_and_nothing_else",
         rename_changes_all_files_and_nothing_else,
+    ),
+    (
+        "added_languages_work_with_the_server_of_the_user",
+        added_languages_work_with_the_server_of_the_user,
+    ),
+    (
+        "silence_only_means_something_if_the_user_says_so",
+        silence_only_means_something_if_the_user_says_so,
+    ),
+    (
+        "errors_are_not_forgotten_when_documents_are_closed",
+        errors_are_not_forgotten_when_documents_are_closed,
+    ),
+    (
+        "servers_of_added_languages_have_to_be_there",
+        servers_of_added_languages_have_to_be_there,
     ),
     (
         "rename_that_breaks_something_is_undone",
@@ -1090,6 +1108,203 @@ fn rename_changes_all_files_and_nothing_else() {
         let error = String::from_utf8_lossy(&rename.stderr).into_owned();
         assert!(error.contains(expected), "{error}");
     }
+}
+
+/// Written by the user, and never taken from a repository.
+fn fluff(server: &Path, trusted: Option<&Path>) -> String {
+    let path = |path: &Path| callwake::lsp::uri::display_path(path).to_string();
+    let trusted = trusted.map(|root| format!("'{}'", path(root)));
+    format!(
+        "[security]\ntrusted_workspaces = [{}]\n\
+         [languages.Fluff]\nextensions = ['fluff']\ncommand = ['{}', '--lsp']\n\
+         manifests = ['fluff.conf']\nlanguage_id = 'fluffy'\nline_comment = ';;'\n\
+         install_hint = 'fluffup install'\n",
+        trusted.unwrap_or_default(),
+        path(server)
+    )
+}
+
+fn added_languages_work_with_the_server_of_the_user() {
+    let workspace = Workspace::empty("analyzes-text");
+    workspace.write("fluff.conf", "");
+    let lib_text = "function price() {\n}\nfunction unneeded() {\n}\n";
+    let lib = workspace.write("lib.fluff", lib_text);
+    let main_text =
+        "function total() {\n  price()\n  broken()\n}\ntotal()\n;; unneeded, unlike the price\n";
+    let main = workspace.write("main.fluff", main_text);
+    let trace = workspace.outside("was-run");
+    let server = install_server(&workspace.outside("tools"), "fluffd", Some(&trace));
+    let cli = Cli::new(&workspace);
+    let run = |args: &[&str]| {
+        let output = cli.run(args);
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), stdout(&output), error)
+    };
+    let read = |path: &Path| fs::read_to_string(path).expect("read file");
+
+    // A repository has no say in which programs run.
+    let own = fluff(&server, None);
+    let languages = own.find("[languages").expect("languages");
+    workspace.write("callwake.toml", &own[languages..]);
+    let (code, _, error) = run(&["check", "main.fluff"]);
+    assert_eq!(code, Some(1), "{error}");
+    fs::remove_file(workspace.root().join("callwake.toml")).expect("remove file");
+
+    cli.configure(&fluff(&server, None));
+    let (code, _, error) = run(&["check", "main.fluff"]);
+    assert_eq!(code, Some(1), "{error}");
+    assert!(error.contains("trusted_workspaces"), "{error}");
+    assert!(!trace.exists(), "the server was run");
+
+    cli.configure(&fluff(&server, Some(workspace.root())));
+    let check = |expected: &str| {
+        // The daemon reads the configuration again after a moment.
+        let mut last = String::new();
+        wait_until(expected, || {
+            let (code, text, error) = run(&["check", "main.fluff"]);
+            last = format!("{code:?} {text} {error}");
+            code == Some(0)
+        });
+        assert!(last.contains(expected), "{last}");
+    };
+    check("main.fluff is broken");
+    assert!(trace.exists());
+    let documents = workspace.state("documents");
+    assert!(
+        documents.contains("textDocument/didOpen main.fluff fluffy"),
+        "{documents}"
+    );
+
+    let (code, text, _) = run(&["impact", "lib.fluff", "price"]);
+    assert!(code == Some(0) && text.contains("main.fluff"), "{text}");
+    let (code, text, error) = run(&["rename", "lib.fluff", "price", "cost"]);
+    assert_eq!(code, Some(0), "{text}{error}");
+    assert!(
+        text.starts_with("Renamed price -> cost: 3 places in 2 files."),
+        "{text}"
+    );
+    assert_eq!(read(&lib), lib_text.replace("price", "cost"));
+    let (code, text, _) = run(&["undo"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        (read(&lib), read(&main)),
+        (lib_text.into(), main_text.into())
+    );
+    let (code, text, error) = run(&["unused", "."]);
+    assert!(
+        code == Some(0) && text.contains("unneeded"),
+        "{text}{error}"
+    );
+    let (code, text, error) = run(&["delete", "lib.fluff", "unneeded"]);
+    assert_eq!(code, Some(0), "{text}{error}");
+    assert_eq!(read(&lib), "function price() {\n}\n");
+    let (code, text, error) = run(&["delete", "lib.fluff", "price"]);
+    assert!(
+        code != Some(0) && read(&lib).contains("price"),
+        "{text}{error}"
+    );
+    workspace.write("main.fluff", &main_text.replace("broken", "fine"));
+    check("No diagnostics.");
+
+    // Another command is another server.
+    let starts = workspace.count("initialize");
+    let other = workspace.outside("was-run-too");
+    let server = install_server(&workspace.outside("other"), "fluffd", Some(&other));
+    cli.configure(&fluff(&server, Some(workspace.root())));
+    wait_until("the other server", || {
+        run(&["check", "main.fluff"]);
+        other.exists()
+    });
+    check("No diagnostics.");
+    assert!(workspace.count("initialize") > starts);
+
+    // What is wrong with the configuration is said instead of that the file is unknown.
+    cli.configure("[languages.fluff]\nextensions = 'fluff'\n");
+    wait_until("the problem", || {
+        let (code, _, error) = run(&["check", "main.fluff"]);
+        code == Some(1) && error.contains("command is missing")
+    });
+}
+
+fn silence_only_means_something_if_the_user_says_so() {
+    let workspace = Workspace::empty("mentions-only-errors");
+    workspace.write("fluff.conf", "");
+    workspace.write("clean.fluff", "price()\n");
+    let server = install_server(&workspace.outside("tools"), "fluffd", None);
+    let config = fluff(&server, Some(workspace.root()));
+    let cli = Cli::new(&workspace);
+    cli.configure(&config);
+    let check = |file: &str, code: i32, expected: &str| {
+        let check = cli.run(&["check", file]);
+        assert_eq!(check.status.code(), Some(code), "{expected}: {check:?}");
+        assert!(stdout(&check).contains(expected), "{expected}: {check:?}");
+    };
+    let hint = "'reports_before_answers' for [languages.Fluff]";
+    check("clean.fluff", 3, hint);
+    cli.configure(&format!("{config}reports_before_answers = true\n"));
+    check("clean.fluff", 0, "No diagnostics.");
+    for _ in 0..2 {
+        workspace.write("main.fluff", "broken()\n");
+        check("main.fluff", 0, "main.fluff is broken");
+        // A compiler may not have got to this one.
+        let reason = "errors in other files keep the compiler from looking at all of this one";
+        check("clean.fluff", 3, reason);
+        // The server says nothing about this, either.
+        workspace.write("main.fluff", "price()\n");
+        check("main.fluff", 0, "No diagnostics.");
+        check("clean.fluff", 0, "No diagnostics.");
+    }
+    // What the server only tells the user is the reason for its silence.
+    for _ in 0..2 {
+        workspace.write("fluff.conf", "broken");
+        check(
+            "clean.fluff",
+            3,
+            "the language server says: fluff.conf is broken",
+        );
+        check(".", 3, "the language server says: fluff.conf is broken");
+        workspace.write("fluff.conf", "fine");
+        check("clean.fluff", 0, "No diagnostics.");
+    }
+}
+
+fn errors_are_not_forgotten_when_documents_are_closed() {
+    let workspace = Workspace::empty("mentions-only-news");
+    workspace.write("main.fluff", "broken()\n");
+    // More than stay open.
+    for number in 0..130 {
+        workspace.write(&format!("file{number}.fluff"), "price()\n");
+    }
+    let server = install_server(&workspace.outside("tools"), "fluffd", None);
+    let config = fluff(&server, Some(workspace.root()));
+    let cli = Cli::new(&workspace);
+    cli.configure(&format!("{config}reports_before_answers = true\n"));
+    for path in ["main.fluff", ".", ".", "main.fluff"] {
+        let check = cli.run(&["check", path]);
+        let text = stdout(&check);
+        assert!(text.contains("main.fluff is broken"), "{path}: {check:?}");
+    }
+    let [opened, closed] =
+        ["didOpen", "didClose"].map(|method| workspace.count(&format!("textDocument/{method}")));
+    assert!(closed > 0, "{opened} opened, none closed");
+    assert_eq!(workspace.count("initialize"), 1);
+}
+
+fn servers_of_added_languages_have_to_be_there() {
+    let workspace = Workspace::empty("analyzes-text");
+    workspace.write("main.fluff", "price()\n");
+    let cli = Cli::new(&workspace);
+    let missing = workspace.outside("tools").join("fluffd");
+    cli.configure(&fluff(&missing, Some(workspace.root())));
+    let check = cli.run(&["check", "main.fluff"]);
+    let error = String::from_utf8_lossy(&check.stderr).into_owned();
+    assert_eq!(check.status.code(), Some(1), "{check:?}");
+    assert!(error.contains("fluffup install"), "{error}");
+    let doctor = stdout(&cli.run(&["doctor"]));
+    assert!(
+        doctor.contains("Fluff") && doctor.contains("fluffup install"),
+        "{doctor}"
+    );
 }
 
 fn rename_that_breaks_something_is_undone() {

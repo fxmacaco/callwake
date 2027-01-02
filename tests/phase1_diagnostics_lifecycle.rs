@@ -69,6 +69,10 @@ const TESTS: &[(&str, fn())] = &[
         deleted_document_is_closed_and_cleared,
     ),
     (
+        "deleted_document_is_closed_before_the_server_hears_of_the_file",
+        deleted_document_is_closed_before_the_server_hears_of_the_file,
+    ),
+    (
         "evicted_servers_are_shut_down",
         evicted_servers_are_shut_down,
     ),
@@ -318,6 +322,28 @@ fn rejected_pull_is_not_repeated() {
         assert_eq!(messages(&daemon.check(&file)), ["main.ts from server 1"]);
     }
     assert_eq!(workspace.count("textDocument/diagnostic"), 1);
+}
+
+/// Some servers take no notice of what happens to the file of an open document.
+fn deleted_document_is_closed_before_the_server_hears_of_the_file() {
+    let workspace = Workspace::new("echo");
+    let daemon = Daemon::new();
+    let main = workspace.write("main.ts", "export const a = 1;\n");
+    let extra = workspace.write("extra.ts", "export const b = 1;\n");
+    daemon.check(&extra);
+    daemon.check(&main);
+
+    let events = "workspace/didChangeWatchedFiles";
+    let before = workspace.count(events);
+    fs::remove_file(&extra).expect("delete tracked file");
+    wait_until("the server to be told", || {
+        daemon.check(&main);
+        workspace.count(events) > before
+    });
+    let received = workspace.state("received");
+    let received: Vec<_> = received.lines().collect();
+    let last = |method: &str| received.iter().rposition(|line| *line == method);
+    assert!(last("textDocument/didClose") < last(events), "{received:?}");
 }
 
 fn deleted_document_is_closed_and_cleared() {

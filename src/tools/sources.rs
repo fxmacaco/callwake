@@ -12,7 +12,7 @@ use crate::daemon::files::{read_source_text, MAX_FILE_BYTES};
 use crate::daemon::registry::{load_user_config, tool_command, SearchPath};
 use crate::daemon::root::{
     canonicalize_best_effort, cargo_workspace_root, confine_path_to_workspace, is_file_on_disk,
-    is_linked_worktree, is_source_in_output, resolve_workspace, Language,
+    is_linked_worktree, is_source_in_output, is_tool_dir, resolve_workspace, Language,
 };
 use crate::error::CallwakeError;
 
@@ -142,13 +142,19 @@ fn is_other_file(path: &Path) -> bool {
     const EXTENSIONS: &[&str] = &[
         "astro",
         "bat",
+        "bats",
         "bazel",
         "cfg",
         "clj",
         "cmake",
+        "eex",
+        "erb",
+        "gemspec",
         "gradle",
         "graphql",
         "groovy",
+        "haml",
+        "heex",
         "htm",
         "html",
         "in",
@@ -160,22 +166,26 @@ fn is_other_file(path: &Path) -> bool {
         "kts",
         "md",
         "mdx",
+        "mill",
+        "neon",
         "proto",
         "properties",
-        "ps1",
         "pyi",
         "pyx",
+        "rbi",
         "rst",
-        "scala",
-        "sh",
-        "svelte",
-        "swift",
+        "sbt",
+        "sc",
+        "storyboard",
         "toml",
+        "twig",
         "txt",
-        "vue",
+        "xib",
         "xml",
         "yaml",
         "yml",
+        "zon",
+        "zsh",
     ];
     let name = path.file_name().and_then(|name| name.to_str());
     let name = name.unwrap_or_default().to_ascii_lowercase();
@@ -183,7 +193,10 @@ fn is_other_file(path: &Path) -> bool {
     let is_generated = name.contains("lock") || name == "compile_commands.json";
     match name.rsplit_once('.') {
         Some((_, extension)) => !is_generated && EXTENSIONS.contains(&extension),
-        None => ["makefile", "dockerfile", "justfile", "procfile"].contains(&name.as_str()),
+        None => matches!(
+            &*name,
+            "makefile" | "dockerfile" | "justfile" | "procfile" | "rakefile" | "gemfile"
+        ),
     }
 }
 
@@ -236,10 +249,12 @@ pub fn languages_in(dir: &Path) -> Vec<(Language, usize, PathBuf)> {
     let mut found: Vec<(Language, usize, PathBuf)> = Vec::new();
     let mut entries = SourceFiles::default();
     walk(dir, dir, MAX_ENTRIES_OF_SETUP, &mut entries, |_, path| {
-        let Ok(language) = Language::from_path(&path) else {
-            return;
+        let language = match Language::from_path(&path) {
+            // The server of TypeScript needs something else for them.
+            Ok(Language::Vue) => Language::Vue,
+            Ok(language) => language.session_language(),
+            Err(_) => return,
         };
-        let language = language.session_language();
         match found.iter_mut().find(|(known, ..)| *known == language) {
             Some((_, count, _)) => *count += 1,
             None => found.push((language, 1, path)),
@@ -429,6 +444,9 @@ fn dir_kind(path: &Path) -> DirKind {
         Some("dist" | "build") => DirKind::Output,
         // Builds of C# write there. Elsewhere, it is an ordinary name.
         Some("obj") if has_csharp_project(path) => DirKind::Ignored,
+        // It only has types and bundles that SvelteKit makes.
+        Some(".svelte-kit" | ".nuxt" | ".output") => DirKind::Ignored,
+        _ if is_tool_dir(path) => DirKind::Ignored,
         _ => DirKind::Source,
     }
 }
@@ -506,24 +524,35 @@ fn keep_text_files<T: Send>(
 
 /// Splits `files` into requests that together cover all of them.
 ///
-/// Language servers only report on the files they are asked about, while one run of Cargo covers a
-/// whole workspace.
+/// Language servers only report on the files they are asked about, while one run of a compiler covers
+/// a whole workspace.
 pub fn plan_check(files: &[PathBuf]) -> Vec<CheckUnit> {
     let mut units = Vec::new();
     let mut packages: BTreeMap<PathBuf, Vec<&PathBuf>> = BTreeMap::new();
+    let mut projects: BTreeMap<(&str, PathBuf), Vec<PathBuf>> = BTreeMap::new();
     for file in files {
-        let package = match Language::from_path(file) {
-            Ok(Language::Rust) => resolve_workspace(file).ok().map(|key| key.manifest_root),
+        let project = match Language::from_path(file) {
+            Ok(Language::Rust | Language::Zig | Language::PowerShell | Language::Bash) => {
+                resolve_workspace(file).ok()
+            }
             _ => None,
         };
-        match package {
-            Some(package) => packages.entry(package).or_default().push(file),
+        match project.map(|key| (key.language, key.manifest_root)) {
+            Some((Language::Rust, package)) => packages.entry(package).or_default().push(file),
+            Some((language, root)) => {
+                let project = projects.entry((language.config_key(), root));
+                project.or_default().push(file.clone());
+            }
             None => units.push(CheckUnit {
                 files: vec![file.clone()],
                 whole_project: false,
             }),
         }
     }
+    units.extend(projects.into_values().map(|files| CheckUnit {
+        files,
+        whole_project: true,
+    }));
 
     while let Some((package, mut covered)) = packages.pop_first() {
         for member in workspace_members(&package) {
@@ -697,6 +726,61 @@ mod tests {
         }
         let found = collect_source_files(tmp.path(), tmp.path());
         assert_eq!((found.files.len(), found.skipped.not_text), (40, 10));
+    }
+
+    #[test]
+    fn what_tools_have_written_is_no_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in [
+            "composer.json",
+            "mix.exs",
+            "vendor/a/b.php",
+            "deps/plug/lib/plug.ex",
+            "_build/dev/a.ex",
+            ".dart_tool/a.dart",
+            ".zig-cache/o/a.zig",
+            ".metals/a.scala",
+            "lib/src/vendor/c.php",
+            "lib/deps/d.ex",
+        ] {
+            write(root, name, b"x = 1\n");
+        }
+        let found = collect_source_files(root, root).files;
+        let names = found.iter().map(|file| {
+            let name = file.strip_prefix(root).unwrap_or(file);
+            name.to_string_lossy().replace('\\', "/")
+        });
+        let mut names: Vec<String> = names.collect();
+        names.sort();
+        assert_eq!(names, ["lib/deps/d.ex", "lib/src/vendor/c.php", "mix.exs"]);
+    }
+
+    #[test]
+    fn scripts_of_a_project_are_checked_together_for_each_language() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let files = ["a.sh", "b/c.sh", "a.ps1", "b/c.psm1", "d.py", "e.lua"]
+            .map(|name| write(root, name, b"x = 1\n"));
+        let names = |unit: &CheckUnit| {
+            let names = unit.files.iter().map(|file| {
+                let name = file.strip_prefix(root).unwrap_or(file);
+                name.to_string_lossy().replace('\\', "/")
+            });
+            (names.collect::<Vec<_>>().join(" "), unit.whole_project)
+        };
+        let mut units: Vec<_> = plan_check(&files).iter().map(names).collect();
+        units.sort();
+        let expected = [
+            ("a.ps1 b/c.psm1", true),
+            ("a.sh b/c.sh", true),
+            ("d.py", false),
+            ("e.lua", false),
+        ];
+        let expected = expected.map(|(files, whole)| (files.to_string(), whole));
+        assert_eq!(units, expected);
     }
 
     #[test]

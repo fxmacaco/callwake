@@ -238,7 +238,7 @@ footer { border-top: 1px solid var(--line); }
 <header class="top">
   <div class="wrap">
     <a class="lockup" href="#top" aria-label="Callwake, back to top"><img src="logo-dark.svg" width="32" height="32" alt="">Callwake</a>
-    <span class="ver mono">1.2.1</span>
+    <span class="ver mono">1.3.0</span>
     <details class="menu">
       <summary>Menu</summary>
       <nav aria-label="Sections">
@@ -267,7 +267,7 @@ footer { border-top: 1px solid var(--line); }
 <div class="wrap hero">
   <div class="pitch">
     <h1>Language servers, kept warm.</h1>
-    <p class="lede">Callwake is one Rust binary that keeps your language servers running between calls. AI coding agents and editors ask it for diagnostics, references and types over MCP or the command line, in ten languages. The project loads on the first call, and later calls reuse it.</p>
+    <p class="lede">Callwake is one Rust binary that keeps your language servers running between calls. AI coding agents and editors ask it for diagnostics, references and types over MCP or the command line, in 23 languages and any other that you add. The project loads on the first call, and later calls reuse it.</p>
     <div class="install">
       <div class="cmd">
         <code id="cargo"><span>cargo install</span> <span>--path .</span> <span>--locked</span></code>
@@ -279,9 +279,9 @@ footer { border-top: 1px solid var(--line); }
       </div>
     </div>
     <dl class="specs">
-      <div><dt>Binary, Windows x64</dt><dd>about 3.4 MB</dd></div>
+      <div><dt>Binary, Windows x64</dt><dd>about @SIZE@ MB</dd></div>
       <div><dt>MCP schema</dt><dd>2,110 chars</dd></div>
-      <div><dt>Tests</dt><dd>630 passing</dd></div>
+      <div><dt>Tests</dt><dd>@TESTS@ passing</dd></div>
       <div><dt>License</dt><dd>MIT</dd></div>
     </dl>
   </div>
@@ -468,6 +468,15 @@ callwake outline src/router.ts</pre>
           <tr><th scope="row">Kotlin</th><td><code>kotlin-lsp</code>, in projects that you trust</td></tr>
           <tr><th scope="row">C#</th><td><code>roslyn-language-server</code>, <code>csharp-ls</code>, in projects that you trust</td></tr>
           <tr><th scope="row">C, C++</th><td><code>clangd</code></td></tr>
+          <tr><th scope="row">Dart, Flutter</th><td><code>dart</code></td></tr>
+          <tr><th scope="row">PHP</th><td><code>phpantom_lsp</code></td></tr>
+          <tr><th scope="row">Vue, Svelte</th><td>The TypeScript server with the plugin of Vue, <code>svelte-language-server</code></td></tr>
+          <tr><th scope="row">Lua, Luau</th><td><code>lua-language-server</code>, <code>luau-lsp</code></td></tr>
+          <tr><th scope="row">Elixir, Swift, Scala</th><td><code>expert</code>, <code>sourcekit-lsp</code>, <code>metals</code>, in projects that you trust</td></tr>
+          <tr><th scope="row">Zig</th><td><code>zls</code>, and <code>zig</code> for <code>check</code></td></tr>
+          <tr><th scope="row">Ruby</th><td><code>sorbet</code> or <code>ruby-lsp</code>, in projects that you trust</td></tr>
+          <tr><th scope="row">PowerShell, Bash</th><td>PowerShell Editor Services, <code>bash-language-server</code> with <code>shellcheck</code></td></tr>
+          <tr><th scope="row">Any other</th><td>The one that you name in your configuration</td></tr>
         </table>
       </div>
       <div>

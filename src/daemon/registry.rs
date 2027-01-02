@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::daemon::files::read_text_within;
+use crate::daemon::languages::{custom_languages, parse_custom_languages, CustomLanguage};
 use crate::daemon::root::{
     canonicalize_best_effort, confine_path_to_workspace, enclosing_checkout, language_root,
     leads_off_disk, metadata_on_disk, Language,
@@ -17,7 +18,10 @@ use crate::daemon::root::{
 use crate::daemon::trust::{is_native_typescript, WithheldTools, WorkspaceTrust, VENV_DIRS};
 use crate::environment::{self, ClientEnv};
 use crate::error::{CallwakeError, Result};
+use crate::lsp::components::{self, SVELTE, VUE};
+use crate::lsp::untrusted::check_trust;
 use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix};
+use crate::lsp::{bash, powershell, ruby, swift};
 use crate::setup;
 
 /// Built-in trusted language server preset definition.
@@ -59,7 +63,7 @@ pub const BUILTIN_PRESETS: &[ServerPreset] = &[
         id: "vtsls",
         binary_name: "vtsls",
         default_args: &["--stdio"],
-        languages: &[Language::TypeScript, Language::JavaScript],
+        languages: &[Language::TypeScript, Language::JavaScript, Language::Vue],
         install_hint: "npm install -g @vtsls/language-server",
     },
     ServerPreset {
@@ -73,7 +77,7 @@ pub const BUILTIN_PRESETS: &[ServerPreset] = &[
         id: "typescript-language-server",
         binary_name: "typescript-language-server",
         default_args: &["--stdio"],
-        languages: &[Language::TypeScript, Language::JavaScript],
+        languages: &[Language::TypeScript, Language::JavaScript, Language::Vue],
         // Version 7 does not have the program that this server needs.
         install_hint: "npm install -g typescript-language-server typescript@6",
     },
@@ -149,12 +153,106 @@ pub const BUILTIN_PRESETS: &[ServerPreset] = &[
         languages: &[Language::Cpp, Language::C],
         install_hint: "callwake setup",
     },
+    ServerPreset {
+        id: "dart",
+        binary_name: "dart",
+        default_args: &["language-server", "--protocol=lsp", "--client-id=callwake"],
+        languages: &[Language::Dart],
+        install_hint: "https://dart.dev/get-dart",
+    },
+    ServerPreset {
+        id: "phpantom",
+        binary_name: "phpantom_lsp",
+        default_args: &[],
+        languages: &[Language::Php],
+        install_hint: "callwake setup",
+    },
+    ServerPreset {
+        id: "svelte-language-server",
+        binary_name: "svelteserver",
+        default_args: &["--stdio"],
+        languages: &[Language::Svelte],
+        install_hint: SVELTE.install_hint,
+    },
+    ServerPreset {
+        id: "lua-language-server",
+        binary_name: "lua-language-server",
+        default_args: &[],
+        languages: &[Language::Lua],
+        install_hint: "callwake setup",
+    },
+    ServerPreset {
+        id: "luau-lsp",
+        binary_name: "luau-lsp",
+        default_args: &["lsp"],
+        languages: &[Language::Luau],
+        install_hint: "callwake setup",
+    },
+    ServerPreset {
+        id: "expert",
+        binary_name: "expert",
+        default_args: &["--stdio"],
+        languages: &[Language::Elixir],
+        install_hint: "callwake setup",
+    },
+    ServerPreset {
+        id: "sourcekit-lsp",
+        binary_name: "sourcekit-lsp",
+        default_args: &[],
+        languages: &[Language::Swift],
+        install_hint: "https://www.swift.org/install",
+    },
+    ServerPreset {
+        id: "zls",
+        binary_name: "zls",
+        default_args: &[],
+        languages: &[Language::Zig],
+        // It has to fit the version of the compiler.
+        install_hint: "https://zigtools.org/zls/install/",
+    },
+    ServerPreset {
+        id: "metals",
+        binary_name: "metals",
+        default_args: &[],
+        languages: &[Language::Scala],
+        install_hint: "cs install metals",
+    },
+    ServerPreset {
+        id: "sorbet",
+        binary_name: "srb",
+        // It says nothing about the files after the first 1,000 errors otherwise.
+        default_args: &["tc", "--lsp", "--disable-watchman", "--lsp-error-cap=0"],
+        languages: &[Language::Ruby],
+        install_hint: "gem install sorbet",
+    },
+    ServerPreset {
+        id: "ruby-lsp",
+        binary_name: "ruby-lsp",
+        default_args: &[],
+        languages: &[Language::Ruby],
+        install_hint: "gem install ruby-lsp",
+    },
+    ServerPreset {
+        id: "powershell-editor-services",
+        binary_name: "Start-EditorServices.ps1",
+        default_args: &[],
+        languages: &[Language::PowerShell],
+        install_hint: "callwake setup",
+    },
+    ServerPreset {
+        id: "bash-language-server",
+        binary_name: "bash-language-server",
+        default_args: &["start"],
+        languages: &[Language::Bash],
+        install_hint: "npm install -g bash-language-server",
+    },
 ];
 
 /// Returns the server to suggest to users who have none for `language`. `has_old_typescript` tells
 /// that the project uses a version of TypeScript that is no server itself.
 fn suggested_preset(language: Language, has_old_typescript: bool) -> Option<&'static ServerPreset> {
     preset_by_id(match language {
+        Language::Vue => "vtsls",
         Language::TypeScript | Language::JavaScript if has_old_typescript => "vtsls",
         Language::TypeScript | Language::JavaScript => "tsc",
         Language::Python => "pyright",
@@ -164,6 +262,19 @@ fn suggested_preset(language: Language, has_old_typescript: bool) -> Option<&'st
         Language::Kotlin => "kotlin-lsp",
         Language::CSharp => "roslyn-language-server",
         Language::C | Language::Cpp => "clangd",
+        Language::Dart => "dart",
+        Language::Php => "phpantom",
+        Language::Svelte => "svelte-language-server",
+        Language::Lua => "lua-language-server",
+        Language::Luau => "luau-lsp",
+        Language::Elixir => "expert",
+        Language::Swift => "sourcekit-lsp",
+        Language::Zig => "zls",
+        Language::Scala => "metals",
+        Language::Ruby => "ruby-lsp",
+        Language::PowerShell => "powershell-editor-services",
+        Language::Bash => "bash-language-server",
+        Language::Custom(_) => return None,
     })
 }
 
@@ -203,7 +314,7 @@ pub fn presets_for_language(language: Language) -> Vec<&'static ServerPreset> {
 /// `%APPDATA%\callwake\config.toml`).
 ///
 /// Only the user's global configuration may allowlist custom binary paths or trust a workspace.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct GlobalConfig {
     pub allowlisted_binaries: Vec<PathBuf>,
     /// Directories whose own servers and tools may run, including everything below them.
@@ -211,6 +322,8 @@ pub struct GlobalConfig {
     /// Environment variables that language servers get in addition to those known to be harmless.
     pub pass_env: Vec<String>,
     pub preferred_presets: HashMap<String, String>,
+    /// Languages that the user has added, with their servers.
+    pub languages: Vec<CustomLanguage>,
 }
 
 /// Returns the platform-standard global user configuration path, or `None` if this user has no home
@@ -292,6 +405,7 @@ pub fn parse_global_config(toml_str: &str) -> Result<GlobalConfig> {
                 .insert(lang.to_string(), preset_id.to_string());
         }
     }
+    cfg.languages = parse_custom_languages(doc.get("languages"))?;
 
     Ok(cfg)
 }
@@ -303,11 +417,11 @@ pub fn ignored_settings(toml_str: &str) -> Vec<String> {
         return Vec::new();
     };
     let mut ignored = Vec::new();
-    let known = ["security", "presets", "allowlisted_binaries"];
+    let known = ["security", "presets", "languages", "allowlisted_binaries"];
     for (key, item) in doc.iter() {
         if !known.contains(&key) {
             ignored.push(format!(
-                "'{key}' is unknown, expected [presets] or [security]"
+                "'{key}' is unknown, expected [presets], [security] or [languages]"
             ));
         } else if key != "allowlisted_binaries" && !item.is_table_like() {
             ignored.push(format!("'{key}' is not a table"));
@@ -326,14 +440,14 @@ pub fn ignored_settings(toml_str: &str) -> Vec<String> {
             ));
         }
     }
-    use Language::{CSharp, Cpp, Go, Java, Kotlin, Python, Rust, TypeScript};
-    let languages = [TypeScript, Python, Rust, Go, Java, Kotlin, CSharp, Cpp];
+    let languages = Language::WITH_SERVERS;
     for (key, item) in entries("presets") {
         let language = languages
             .iter()
             .find(|language| language.config_key() == key);
         let Some(language) = language else {
-            let known = languages.map(Language::config_key).join(", ");
+            let known: Vec<_> = languages.iter().map(|known| known.config_key()).collect();
+            let known = known.join(", ");
             ignored.push(format!("'{key}' in [presets] is unknown, expected {known}"));
             continue;
         };
@@ -448,6 +562,11 @@ pub fn parse_repo_config(toml_str: &str, global: &GlobalConfig) -> Result<RepoCo
                 ))
             })?;
             verify_allowlisted_binary(Path::new(raw), global)?;
+        }
+        if key == "languages" {
+            return Err(CallwakeError::SecurityPolicy(
+                "a repository cannot add a language, only your own configuration can".to_string(),
+            ));
         }
         verify_known_key(key, "at the top level", REPO_CONFIG_KEYS)?;
     }
@@ -569,12 +688,38 @@ pub struct ResolvedServer {
     /// What the user allows to run in the project, if the server is for one.
     #[serde(skip)]
     pub trust: Option<WorkspaceTrust>,
+    /// The language that the user has added with this server.
+    #[serde(skip)]
+    pub custom: Option<&'static CustomLanguage>,
 }
 
 impl ResolvedServer {
+    /// Returns the server with this preset and its name as the program, for the project at `root`.
+    #[cfg(test)]
+    pub fn for_tests(preset: &str, root: &Path, is_trusted: bool) -> Self {
+        let trusted = is_trusted.then(|| root.to_path_buf());
+        let global = GlobalConfig {
+            trusted_workspaces: trusted.into_iter().collect(),
+            ..GlobalConfig::default()
+        };
+        Self {
+            preset_id: preset.to_string(),
+            executable: PathBuf::from(preset),
+            args: Vec::new(),
+            source: ResolutionSource::SystemPath,
+            path_env: None,
+            environment: Vec::new(),
+            trust: Some(WorkspaceTrust::new(root, &global)),
+            custom: None,
+        }
+    }
+
     /// Returns the built-in preset this server belongs to, judging allowlisted binaries by
-    /// their file name.
+    /// their file name. Nothing is taken for granted about the servers of other languages.
     pub fn known_preset_id(&self) -> Option<&'static str> {
+        if self.custom.is_some() {
+            return None;
+        }
         preset_by_id(&self.preset_id)
             .or_else(|| preset_by_binary(&self.executable))
             .map(|preset| preset.id)
@@ -590,6 +735,13 @@ impl ResolvedServer {
         self.trust
             .as_ref()
             .is_none_or(|trust| trust.allows(program))
+    }
+
+    /// Returns the first program called `name` in the `PATH` of this server that may run.
+    pub fn find_in_path(&self, name: &str) -> Option<PathBuf> {
+        env::split_paths(self.path_env.as_deref()?)
+            .filter_map(|dir| find_executable_in_dir(&dir, name))
+            .find(|program| self.may_run(program))
     }
 
     /// Returns the program and arguments to start this server with.
@@ -705,6 +857,8 @@ pub enum ResolutionSource {
     AllowlistedConfig,
     /// Installed by `callwake setup`.
     Setup,
+    /// Part of an extension of VS Code.
+    Extension,
 }
 
 impl ResolutionSource {
@@ -717,6 +871,7 @@ impl ResolutionSource {
             Self::SystemPath => "PATH",
             Self::AllowlistedConfig => "allowlisted in config",
             Self::Setup => "callwake setup",
+            Self::Extension => "VS Code extension",
         }
     }
 }
@@ -802,10 +957,16 @@ fn tool_dirs<'a>(
             }
         }
     }
-    // Pyright is an npm package as well.
+    // Pyright is an npm package as well, and so are many servers of other languages.
     if matches!(
         language,
-        Language::Python | Language::TypeScript | Language::JavaScript
+        Language::Python
+            | Language::TypeScript
+            | Language::JavaScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Bash
+            | Language::Custom(_)
     ) {
         for dir in dirs {
             let bin = dir.join("node_modules").join(".bin");
@@ -841,12 +1002,22 @@ impl<'a> ToolSearch<'a> {
         let mut workspace = tool_dirs(language, trusted.into_iter());
         workspace.retain(|(dir, _)| dir.is_dir());
         let mut ignored = tool_dirs(language, untrusted.into_iter());
-        let (elsewhere, ignored_in_path): (Vec<_>, Vec<_>) = search
+        let extensions = (language == Language::PowerShell).then(powershell::extension_dirs);
+        let extensions = extensions.into_iter().flatten();
+        let (mut elsewhere, ignored_in_path): (Vec<_>, Vec<_>) = search
             .dirs
             .iter()
             .cloned()
+            .chain(extensions.map(|dir| (dir, ResolutionSource::Extension)))
             .partition(|(dir, _)| trust.allows(dir));
         ignored.extend(ignored_in_path);
+        if language == Language::Swift {
+            let mut dirs = elsewhere.iter();
+            let compiler = dirs.find_map(|(dir, _)| find_executable_in_dir(dir, "swift"));
+            let dirs = swift::server_dirs(compiler.as_deref()).into_iter();
+            let dirs = dirs.filter(|dir| trust.allows(dir));
+            elsewhere.extend(dirs.map(|dir| (dir, ResolutionSource::SystemPath)));
+        }
         Self {
             trust,
             global,
@@ -872,7 +1043,7 @@ impl<'a> ToolSearch<'a> {
         dirs.iter()
             .filter_map(|(dir, source)| {
                 let mut names = preset.program_names();
-                let found = names.find_map(|name| find_executable_in_dir(dir, name))?;
+                let found = names.find_map(|name| find_program(dir, name))?;
                 Some((found, *source))
             })
             // Directories in `PATH` can contain links into the workspace.
@@ -906,14 +1077,30 @@ impl<'a> ToolSearch<'a> {
     fn presets(&self, language: Language) -> Vec<&'static ServerPreset> {
         let mut presets = presets_for_language(language);
         if matches!(language, Language::TypeScript | Language::JavaScript) {
-            // Only one that runs the version of the project reports the same as its compiler.
+            // Only one that runs the version of the project reports the same as its compiler. The
+            // compiler that is a server itself knows nothing of components.
             let typescript = self.trust.typescript();
+            let has_components = components::are_used_in(&self.trust);
             presets.sort_by_key(|preset| match &typescript {
-                Some(found) => found.is_native() != (preset.id == "tsc"),
+                Some(found) => (found.is_native() && !has_components) != (preset.id == "tsc"),
                 None => false,
             });
         }
+        // It reports nothing about projects that were not set up for it.
+        if !ruby::uses_sorbet(&self.trust) {
+            presets.retain(|preset| preset.id != "sorbet");
+        }
         presets
+    }
+
+    /// Finds the server of a language that the user has added.
+    fn locate_custom(&self, language: &CustomLanguage) -> Option<(PathBuf, ResolutionSource)> {
+        let program = Path::new(&language.program);
+        if !program.is_absolute() {
+            return self.locate_tool(&language.program);
+        }
+        let may_run = program.is_file() && self.trust.allows(program);
+        may_run.then(|| (program.to_path_buf(), ResolutionSource::AllowlistedConfig))
     }
 
     /// Finds a tool that is not a language server.
@@ -942,13 +1129,19 @@ impl<'a> ToolSearch<'a> {
             let typescript = || self.trust.typescript();
             preset.id != "tsc" || typescript().is_some_and(|found| found.is_native())
         };
-        let presets: Vec<_> = presets.iter().filter(|preset| is_server(preset)).collect();
+        let presets = presets.iter().filter(|preset| is_server(preset));
+        let names: Vec<_> = presets.flat_map(|preset| preset.program_names()).collect();
+        self.find_ignored_program(&names)
+    }
+
+    /// Returns the first program with one of the `names` that the user does not trust.
+    fn find_ignored_program(&self, names: &[&str]) -> Option<PathBuf> {
         self.ignored
             .iter()
             // Do not look at what links of the workspace lead to.
             .filter(|(dir, _)| confine_path_to_workspace(dir, self.trust.boundary()).is_ok())
             .find_map(|(dir, _)| {
-                let mut names = presets.iter().flat_map(|preset| preset.program_names());
+                let mut names = names.iter();
                 names.find_map(|name| find_executable(dir, name, metadata_on_disk))
             })
     }
@@ -1006,8 +1199,28 @@ pub fn resolve_server(
             path_env: Some(tools.path_env()),
             environment: tools.environment(),
             trust: Some(tools.trust.clone()),
+            custom: match language {
+                Language::Custom(custom) => Some(custom),
+                _ => None,
+            },
         })
     };
+    if let Language::Custom(custom) = language {
+        return match tools.locate_custom(custom) {
+            Some((executable, source)) => found((
+                custom.program_name(),
+                executable,
+                custom.args.clone(),
+                source,
+            )),
+            None => Err(CallwakeError::ServerNotFound {
+                language: custom.name.clone(),
+                tried: vec![custom.program.clone()],
+                install_hint: custom.install_hint.clone(),
+                ignored: tools.find_ignored_program(&[&custom.program]),
+            }),
+        };
+    }
     let found_preset = |preset: &ServerPreset, (executable, source)| {
         found((preset.id, executable, preset.owned_default_args(), source))
     };
@@ -1086,6 +1299,8 @@ pub enum ServerSearch {
     Found(Box<ResolvedServer>),
     /// The one to install.
     Missing(&'static ServerPreset),
+    /// The one of a language that the user has added.
+    MissingCustom(&'static CustomLanguage),
 }
 
 /// Looks for a server for the files in `language` of the project in `root`, or for one to install.
@@ -1098,13 +1313,25 @@ pub fn search_server(
     let search = SearchPath::from_env(None);
     match resolve_server(language, root, global, repo.as_ref(), &search) {
         Ok(server) => Ok(ServerSearch::Found(Box::new(server))),
-        Err(CallwakeError::ServerNotFound { install_hint, .. }) => presets_for_language(language)
-            .into_iter()
-            .find(|preset| preset.install_hint == install_hint)
-            .map(ServerSearch::Missing)
-            .ok_or_else(|| CallwakeError::Config(format!("install one with: {install_hint}"))),
+        Err(CallwakeError::ServerNotFound { install_hint, .. }) => {
+            if let Language::Custom(custom) = language {
+                return Ok(ServerSearch::MissingCustom(custom));
+            }
+            presets_for_language(language)
+                .into_iter()
+                .find(|preset| preset.install_hint == install_hint)
+                .map(ServerSearch::Missing)
+                .ok_or_else(|| CallwakeError::Config(format!("install one with: {install_hint}")))
+        }
         Err(err) => Err(err),
     }
+}
+
+/// Tells whether the program `name` is there for files in `language`, with the `PATH` of this process.
+pub fn has_tool(language: Language, root: &Path, global: &GlobalConfig, name: &str) -> bool {
+    let search = SearchPath::from_env(None);
+    let tools = ToolSearch::new(language, root, global, &search);
+    tools.locate_tool(name).is_some()
 }
 
 /// Adds `dir` to `trusted_workspaces` in the text of the global configuration.
@@ -1147,22 +1374,42 @@ pub fn toolchain_id(
     // Servers run these to learn about installed packages, build scripts and the like.
     let programs: &[&str] = match language {
         Language::Python => &["python", "python3", "node"],
-        Language::TypeScript | Language::JavaScript => &["node"],
+        Language::TypeScript | Language::JavaScript | Language::Vue => {
+            &["node", VUE.launcher, SVELTE.launcher]
+        }
         Language::Rust => &["cargo", "rustc"],
         Language::Go => &["go"],
         Language::Java | Language::Kotlin => &["java"],
         Language::CSharp => &["dotnet"],
-        Language::C | Language::Cpp => &[],
+        Language::Scala => &["java", "sbt", "scala-cli", "mill"],
+        Language::Elixir => &["elixir", "erl"],
+        Language::Zig => &["zig"],
+        Language::Swift => &["swift"],
+        Language::Ruby => &["ruby", "bundle"],
+        Language::PowerShell => powershell::PROGRAMS,
+        Language::Bash => &["node", bash::CHECKER],
+        // Many servers are written in JavaScript.
+        Language::Svelte | Language::Custom(_) => &["node"],
+        Language::C
+        | Language::Cpp
+        | Language::Dart
+        | Language::Php
+        | Language::Lua
+        | Language::Luau => &[],
     };
     let servers = presets_for_language(language)
         .into_iter()
         .flat_map(ServerPreset::program_names);
+    let custom = match language {
+        Language::Custom(custom) => Some(custom.program.as_str()),
+        _ => None,
+    };
     let mut hasher = DefaultHasher::new();
-    for name in servers.chain(programs.iter().copied()) {
+    for name in servers.chain(custom).chain(programs.iter().copied()) {
         let found = tools
             .elsewhere
             .iter()
-            .filter_map(|(dir, _)| find_executable_in_dir(dir, name))
+            .filter_map(|(dir, _)| find_program(dir, name))
             .filter(|exe| tools.trust.allows(exe));
         // Any of these may be the first one that runs, which takes long to find out.
         let candidates = if matches!(name, "rust-analyzer" | "tsc") {
@@ -1223,7 +1470,7 @@ fn is_runnable_rust_analyzer_with(exe: &Path, vars: Vec<(OsString, OsString)>) -
 }
 
 /// Runs `exe --version` with nothing but `vars` as its environment.
-fn version_output(exe: &Path, vars: Vec<(OsString, OsString)>) -> Option<Output> {
+pub(crate) fn version_output(exe: &Path, vars: Vec<(OsString, OsString)>) -> Option<Output> {
     let mut command = Command::new(exe);
     command
         .arg("--version")
@@ -1277,6 +1524,14 @@ pub fn resolve_all_in_path(binary_name: &str) -> Vec<PathBuf> {
         }
     }
     matches
+}
+
+/// Finds the program `name` in `dir`, which may be a script that another program runs.
+fn find_program(dir: &Path, name: &str) -> Option<PathBuf> {
+    if name.ends_with(".ps1") {
+        return Some(dir.join(name)).filter(|script| script.is_file());
+    }
+    find_executable_in_dir(dir, name)
 }
 
 /// Probes a single directory for an executable using native Windows `PATHEXT`
@@ -1337,9 +1592,10 @@ fn find_executable(
     }
 }
 
-/// Diagnostic status of a single built-in server preset reported by `callwake doctor`.
+/// Diagnostic status of a single language server reported by `callwake doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerDetection {
+    /// The preset, or the name of a language that the user has added.
     pub preset_id: String,
     pub binary_name: String,
     pub languages: Vec<String>,
@@ -1354,49 +1610,79 @@ pub struct ServerDetection {
     pub ignored_path: Option<PathBuf>,
 }
 
-/// Looks for all built-in presets the way the daemon does for files in `dir`: in the
-/// workspace around it if the user trusts it, and then on the `PATH` of this process.
+/// Looks for all built-in presets and the servers of other languages the way the daemon does for
+/// files in `dir`: in the workspace around it if the user trusts it, and then on the `PATH` of this
+/// process.
 pub fn detect_installed_servers(dir: Option<&Path>, global: &GlobalConfig) -> Vec<ServerDetection> {
     let dir = dir.unwrap_or_else(|| Path::new("."));
     let search = SearchPath::from_env(None);
-    BUILTIN_PRESETS
-        .iter()
-        .map(|preset| {
-            let primary_lang = preset.languages[0];
-            let root = language_root(dir, primary_lang);
-            let tools = ToolSearch::new(primary_lang, &root, global, &search);
-            let found = tools.locate(preset);
-            ServerDetection {
-                preset_id: preset.id.to_string(),
-                binary_name: preset.binary_name.to_string(),
-                languages: preset
-                    .languages
-                    .iter()
-                    .map(|l| l.display_name().to_string())
-                    .collect(),
-                installed: found.is_some(),
-                install_hint: found.is_none().then(|| preset.install_hint.to_string()),
-                ignored_path: tools.find_ignored(&[preset]),
-                source: found.as_ref().map(|(_, source)| *source),
-                resolved_path: found.map(|(exe, _)| exe),
-            }
+    let tools = |language: Language| {
+        let root = language_root(dir, language);
+        ToolSearch::new(language, &root, global, &search)
+    };
+    let presets = BUILTIN_PRESETS.iter().map(|preset| {
+        let tools = tools(preset.languages[0]);
+        let found = tools.locate(preset);
+        ServerDetection {
+            preset_id: preset.id.to_string(),
+            binary_name: preset.binary_name.to_string(),
+            languages: preset
+                .languages
+                .iter()
+                .map(|l| l.display_name().to_string())
+                .collect(),
+            installed: found.is_some(),
+            install_hint: found.is_none().then(|| preset.install_hint.to_string()),
+            ignored_path: tools.find_ignored(&[preset]),
+            source: found.as_ref().map(|(_, source)| *source),
+            resolved_path: found.map(|(exe, _)| exe),
+        }
+    });
+    let custom = custom_languages().into_iter().filter_map(|language| {
+        let Language::Custom(custom) = language else {
+            return None;
+        };
+        let tools = tools(language);
+        let found = tools.locate_custom(custom);
+        Some(ServerDetection {
+            preset_id: custom.name.clone(),
+            binary_name: custom.program_name().to_string(),
+            languages: vec![custom.name.clone()],
+            installed: found.is_some(),
+            install_hint: found.is_none().then(|| custom.install_hint.clone()),
+            ignored_path: tools.find_ignored_program(&[&custom.program]),
+            source: found.as_ref().map(|(_, source)| *source),
+            resolved_path: found.map(|(exe, _)| exe),
         })
-        .collect()
+    });
+    presets.chain(custom).collect()
 }
 
 /// The program that answers for files of a language in one directory.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolInUse {
     pub language: &'static str,
-    /// Preset of the language server, or `cargo`, which `check` runs instead of one.
+    /// Preset of the language server, or the name of [`checker_of`] its language.
     pub name: String,
+    /// Only `check` runs it.
+    pub is_checker: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<ResolutionSource>,
-    /// Why there is none, such as a mistake in `callwake.toml`.
+    /// Why there is none, such as a mistake in `callwake.toml`, or why it does not start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+}
+
+/// Returns the program that `check` runs for a language instead of asking its server.
+fn checker_of(language: Language) -> Option<&'static str> {
+    match language {
+        Language::Rust => Some("cargo"),
+        Language::Zig => Some("zig"),
+        Language::Bash => Some("shellcheck"),
+        _ => None,
+    }
 }
 
 /// Returns what runs for files in `dir` with the `PATH` of this process, taking into account the
@@ -1404,20 +1690,13 @@ pub struct ToolInUse {
 pub fn tools_in_use(dir: &Path, global: &GlobalConfig) -> Vec<ToolInUse> {
     let search = SearchPath::from_env(None);
     let mut tools = Vec::new();
-    for language in [
-        Language::TypeScript,
-        Language::Python,
-        Language::Rust,
-        Language::Go,
-        Language::Java,
-        Language::Kotlin,
-        Language::CSharp,
-        Language::Cpp,
-    ] {
+    let languages = Language::WITH_SERVERS.iter().copied();
+    for language in languages.chain(custom_languages()) {
         let root = language_root(dir, language);
         let tool = |name: &str, path, source, problem| ToolInUse {
             language: language.config_key(),
             name: name.to_string(),
+            is_checker: checker_of(language) == Some(name),
             path,
             source,
             problem,
@@ -1430,17 +1709,18 @@ pub fn tools_in_use(dir: &Path, global: &GlobalConfig) -> Vec<ToolInUse> {
         );
         tools.push(match server {
             Ok(found) => {
+                let problem = check_trust(&found).err().map(|err| err.user_message());
                 let path = Some(found.executable);
-                tool(&found.preset_id, path, Some(found.source), None)
+                tool(&found.preset_id, path, Some(found.source), problem)
             }
             Err(err) => tool("none", None, None, Some(err.user_message())),
         });
         // A mistake in the configuration keeps `check` from running as well.
-        if language == Language::Rust && !is_misconfigured {
-            let cargo = ToolSearch::new(language, &root, global, &search).locate_tool("cargo");
-            tools.push(match cargo {
-                Some((path, source)) => tool("cargo", Some(path), Some(source), None),
-                None => tool("cargo", None, None, Some("not found on PATH".to_string())),
+        if let Some(name) = checker_of(language).filter(|_| !is_misconfigured) {
+            let found = ToolSearch::new(language, &root, global, &search).locate_tool(name);
+            tools.push(match found {
+                Some((path, source)) => tool(name, Some(path), Some(source), None),
+                None => tool(name, None, None, Some("not found on PATH".to_string())),
             });
         }
     }
@@ -1485,7 +1765,7 @@ args = ["--malicious"]
             ),
             (
                 "[servers.javascript]\npreset = \"vtsls\"\n",
-                "unknown key 'javascript' in [servers], expected cpp, csharp, go, java, kotlin, python, rust, typescript",
+                "unknown key 'javascript' in [servers], expected bash, cpp, csharp, dart, elixir, go, java, kotlin, lua, luau, php, powershell, python, ruby, rust, scala, svelte, swift, typescript, zig",
             ),
             (
                 "servers = { rust = { presett = \"rust-analyzer\" } }\n",
@@ -1532,6 +1812,13 @@ preset = "evil-custom-lsp"
 "#;
         let err = parse_repo_config(invalid, &global).unwrap_err();
         assert!(matches!(err, CallwakeError::SecurityPolicy(_)));
+    }
+
+    #[test]
+    fn repositories_cannot_add_a_language() {
+        let text = "[languages.evil]\nextensions = [\"evil\"]\ncommand = [\"evil\"]\n";
+        let err = parse_repo_config(text, &GlobalConfig::default()).unwrap_err();
+        assert!(matches!(err, CallwakeError::SecurityPolicy(_)), "{err}");
     }
 
     #[test]
@@ -1704,6 +1991,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
             path_env: None,
             environment: Vec::new(),
             trust: None,
+            custom: None,
         };
 
         // Without the script the launcher is left alone and reports the problem itself.
@@ -1924,6 +2212,128 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
             assert_eq!(resolved.executable, own);
             assert_eq!(resolved.withheld(), None);
         }
+    }
+
+    #[test]
+    fn servers_of_added_languages_are_found_like_all_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [repo, tools] = ["repo", "tools"].map(|name| tmp.path().join(name));
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let bin = repo.join("node_modules").join(".bin");
+        let own = install(&bin, "added-by-name-ls");
+        let by_name = crate::daemon::languages::add_text_for_tests(
+            "[languages.byname]\nextensions = 'byname'\ncommand = ['added-by-name-ls', '--stdio']",
+        );
+        let search = SearchPath::new(None, Some(tools.as_os_str()));
+        let find = |global: &GlobalConfig| resolve_server(by_name, &repo, global, None, &search);
+        let err = find(&GlobalConfig::default()).unwrap_err();
+        assert!(
+            matches!(&err, CallwakeError::ServerNotFound { ignored: Some(path), .. } if *path == own),
+            "{err}"
+        );
+        // What the user trusts comes first, and nobody else's server starts for an untrusted one.
+        let elsewhere = install(&tools, "added-by-name-ls");
+        let found = find(&GlobalConfig::default()).unwrap();
+        assert_eq!(
+            (&found.executable, &found.args),
+            (&elsewhere, &vec!["--stdio".to_string()])
+        );
+        assert!(check_trust(&found).is_err());
+        let found = find(&trusting(&repo)).unwrap();
+        assert_eq!(found.executable, own);
+        assert!(check_trust(&found).is_ok());
+
+        // A path is meant as it is. Nothing of the project runs for a harmless server.
+        let exe = install(&tools, "added-by-path-ls");
+        let text = format!(
+            "[languages.bypath]\nextensions = 'bypath'\ncommand = '{}'\nruns_project_code = false",
+            exe.display()
+        );
+        let by_path = crate::daemon::languages::add_text_for_tests(&text);
+        let nothing = SearchPath::default();
+        let global = GlobalConfig::default();
+        let found = resolve_server(by_path, &repo, &global, None, &nothing).unwrap();
+        assert_eq!((&found.executable, found.known_preset_id()), (&exe, None));
+        assert!(check_trust(&found).is_ok());
+        fs::remove_file(&exe).unwrap();
+        assert!(resolve_server(by_path, &repo, &global, None, &nothing).is_err());
+    }
+
+    #[test]
+    fn every_language_names_what_runs_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let added = crate::daemon::languages::add_text_for_tests(
+            "[languages.inuse]\nextensions = 'inuse'\ncommand = 'no-such-program-of-callwake'",
+        );
+        let tools = tools_in_use(tmp.path(), &GlobalConfig::default());
+        let of = |language: Language| {
+            let all = tools
+                .iter()
+                .filter(|tool| tool.language == language.config_key());
+            all.collect::<Vec<_>>()
+        };
+        for language in Language::WITH_SERVERS {
+            let checkers = of(*language);
+            let checkers = checkers.iter().filter(|tool| tool.is_checker);
+            let names: Vec<&str> = checkers.map(|tool| tool.name.as_str()).collect();
+            let expected: Vec<&str> = checker_of(*language).into_iter().collect();
+            assert_eq!(names, expected, "{language:?}");
+        }
+        let [missing] = of(added)[..] else {
+            panic!("{tools:?}");
+        };
+        assert!(missing.path.is_none());
+        let problem = missing.problem.as_deref().unwrap();
+        assert!(problem.contains("no-such-program-of-callwake"), "{problem}");
+    }
+
+    #[test]
+    fn sorbet_answers_where_the_project_has_set_it_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [repo, tools] = ["repo", "tools"].map(|name| tmp.path().join(name));
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        install(&tools, "ruby-lsp");
+        install(&tools, "srb");
+        let search = SearchPath::new(None, Some(tools.as_os_str()));
+        let find = || {
+            let found = resolve_server(Language::Ruby, &repo, &trusting(&repo), None, &search);
+            found.unwrap().preset_id
+        };
+        assert_eq!(find(), "ruby-lsp");
+        fs::create_dir_all(repo.join("sorbet")).unwrap();
+        fs::write(repo.join("sorbet").join("config"), ".\n").unwrap();
+        assert_eq!(find(), "sorbet");
+    }
+
+    #[test]
+    fn the_server_for_swift_is_found_next_to_its_compiler() {
+        let tmp = tempfile::tempdir().unwrap();
+        let toolchain = tmp.path().join("swift").join("bin");
+        let compiler = install(&toolchain, "swift");
+        let server = install(&toolchain, "sourcekit-lsp");
+        let path = tmp.path().join("path");
+        fs::create_dir_all(&path).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&compiler, path.join("swift")).unwrap();
+        #[cfg(windows)]
+        let path = compiler.parent().unwrap();
+        let search = SearchPath::new(None, Some(path.as_os_str()));
+        let found = resolve_in(Language::Swift, tmp.path(), &search).unwrap();
+        let real = |path: &Path| fs::canonicalize(path).unwrap();
+        assert_eq!(real(&found.executable), real(&server));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_scripts_of_the_server_for_powershell_are_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("Start-EditorServices.ps1");
+        fs::write(&script, "").unwrap();
+        let search = SearchPath::new(None, Some(tmp.path().as_os_str()));
+        let other = tempfile::tempdir().unwrap();
+        let global = GlobalConfig::default();
+        let found = resolve_server(Language::PowerShell, other.path(), &global, None, &search);
+        assert_eq!(found.unwrap().executable, script);
     }
 
     #[test]

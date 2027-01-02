@@ -15,7 +15,7 @@ use tokio::task::spawn_blocking;
 
 use crate::daemon::root::confine_path_in_workspace;
 use crate::error::{CallwakeError, Result};
-use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticSeverity};
+use crate::lsp::diagnostics::DiagnosticItem;
 use crate::lsp::encoding::{Position, Range};
 use crate::lsp::uri::uri_to_path;
 use crate::lsp::verdict::CheckStatus;
@@ -119,7 +119,8 @@ impl Proposal {
         let mut add = |uri: &Value, list: &Value, moves: &[(PathBuf, PathBuf)]| -> Result<()> {
             // The file may already go by its new name.
             let new = uri_to_path(uri.as_str().unwrap_or_default())?;
-            let old = moves.iter().find(|(_, to)| *to == new);
+            let plain = |path: &Path| format_path_display(path, None);
+            let old = moves.iter().find(|(_, to)| plain(to) == plain(&new));
             let path = match old {
                 Some((from, _)) => from.clone(),
                 None => own_path(uri)?,
@@ -274,9 +275,7 @@ impl Judge<'_> {
             .await
             .unwrap_or_else(|err| failed_check(None, &err));
         let reason = short_reason(&summary);
-        let counts = |item: &DiagnosticItem| {
-            item.severity == DiagnosticSeverity::Error || (self.tolerates)(item)
-        };
+        let counts = |item: &DiagnosticItem| item.is_failure() || (self.tolerates)(item);
         let units = target.units.into_iter();
         Checked {
             status: summary.status,
@@ -384,6 +383,41 @@ impl Kept {
     }
 }
 
+/// Directories that were missing above a file. Dropping it removes those that are still empty.
+#[derive(Debug, Default)]
+pub(super) struct NewDirs(Vec<PathBuf>);
+
+impl NewDirs {
+    pub(super) fn above(file: &Path) -> Result<Self> {
+        let missing = file.ancestors().skip(1).take_while(|dir| !dir.exists());
+        let missing: Vec<PathBuf> = missing.map(Path::to_path_buf).collect();
+        let mut created = Self::default();
+        for dir in missing.into_iter().rev() {
+            fs::create_dir(&dir).map_err(|err| CallwakeError::file_access(&dir, err))?;
+            created.0.push(dir);
+        }
+        Ok(created)
+    }
+
+    /// From the outermost to the innermost.
+    pub(super) fn paths(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    fn keep(mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for NewDirs {
+    fn drop(&mut self) {
+        while let Some(dir) = self.0.pop() {
+            // Fails if something else is in there by now.
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
 impl Applied {
     pub fn write(edits: Edits) -> Result<Self> {
         let mut applied = Self {
@@ -406,12 +440,7 @@ impl Applied {
             fs::write(&path, &file.new).map_err(|err| CallwakeError::file_access(&path, err))?;
         }
         for (from, to) in edits.moves {
-            let missing = to.ancestors().skip(1).take_while(|dir| !dir.exists());
-            let missing: Vec<PathBuf> = missing.map(Path::to_path_buf).collect();
-            for dir in missing.into_iter().rev() {
-                fs::create_dir(&dir).map_err(|err| CallwakeError::file_access(&dir, err))?;
-                applied.created.push(dir);
-            }
+            applied.created.extend(NewDirs::above(&to)?.keep());
             fs::rename(&from, &to).map_err(|err| CallwakeError::file_access(&from, err))?;
             applied.moved.push((from, to));
         }
@@ -529,5 +558,30 @@ pub(crate) fn describe_check(
             status.label(),
             reason.unwrap_or("unknown reason")
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directories_for_a_question_are_gone_afterwards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a/b/c.java");
+        fs::create_dir(tmp.path().join("a")).unwrap();
+        let dirs = NewDirs::above(&file).unwrap();
+        assert!(tmp.path().join("a/b").exists());
+        assert_eq!(dirs.paths().len(), 1);
+        drop(dirs);
+        assert!(tmp.path().join("a").exists());
+        assert!(!tmp.path().join("a/b").exists());
+
+        // What somebody else has put there stays.
+        let dirs = NewDirs::above(&file).unwrap();
+        fs::write(&file, "").unwrap();
+        drop(dirs);
+        assert!(file.exists());
+        assert!(NewDirs::above(&file).unwrap().paths().is_empty());
     }
 }

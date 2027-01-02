@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use crate::daemon::registry::{find_executable_in_dir, ResolvedServer};
+use crate::daemon::registry::{find_executable_in_dir, ResolvedServer, BUILTIN_PRESETS};
 use crate::daemon::root::Language;
 use crate::daemon::trust::{
     is_native_typescript, ProjectTypeScript, WithheldTools, WorkspaceTrust,
@@ -70,7 +70,8 @@ pub fn initialization_options(server: &ResolvedServer, language: Language) -> Re
             }
         }
         Language::C | Language::Cpp => return Ok(clangd::initialization_options(server)),
-        Language::Rust | Language::Go | Language::Java | Language::Kotlin | Language::CSharp => {}
+        // See `lsp::launch` for the others.
+        _ => {}
     }
     Ok(options)
 }
@@ -80,14 +81,42 @@ fn build_of(preset: &str) -> Option<&'static str> {
     match preset {
         "jdtls" | "kotlin-lsp" => Some("Gradle or Maven build"),
         "roslyn-language-server" | "csharp-ls" => Some("build files (MSBuild)"),
+        "expert" => Some("mix.exs"),
+        "sourcekit-lsp" => Some("Package.swift"),
+        "zls" => Some("build.zig"),
+        "metals" => Some("build (sbt or another tool)"),
+        "sorbet" | "ruby-lsp" => Some("Gemfile"),
         _ => None,
+    }
+}
+
+/// Returns true if servers for `language` run code of a project to load it, or may do so.
+pub fn runs_projects(language: Language) -> bool {
+    match language {
+        // See `components::are_allowed`.
+        Language::Vue => true,
+        Language::Custom(custom) => custom.runs_project_code,
+        _ => BUILTIN_PRESETS
+            .iter()
+            .any(|preset| preset.languages.contains(&language) && build_of(preset.id).is_some()),
     }
 }
 
 /// Fails unless the user trusts the project, if the server runs its build.
 pub fn check_trust(server: &ResolvedServer) -> Result<()> {
-    let build = server.known_preset_id().and_then(build_of);
     let is_trusted = server.trust.as_ref().is_none_or(WorkspaceTrust::is_trusted);
+    if let Some(custom) = server.custom {
+        if custom.runs_project_code && !is_trusted {
+            return Err(CallwakeError::Config(format!(
+                "the server for {0} may run code of a project, so it only starts for projects in \
+                 trusted_workspaces of the global configuration; if it never does, set \
+                 'runs_project_code = false' under [languages.{0}] there",
+                custom.name
+            )));
+        }
+        return Ok(());
+    }
+    let build = server.known_preset_id().and_then(build_of);
     match build {
         Some(build) if !is_trusted => Err(CallwakeError::Config(format!(
             "{} runs the {build} of a project to load it, so it only starts for projects in \
@@ -224,6 +253,7 @@ mod tests {
                 path_env: Some(self.bin.clone().into_os_string()),
                 environment: Vec::new(),
                 trust: Some(WorkspaceTrust::new(&self.package, &global)),
+                custom: None,
             };
             initialization_options(&server, language)
         }

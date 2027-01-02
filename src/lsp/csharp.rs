@@ -1,16 +1,25 @@
-//! What is special about `roslyn-language-server`, the C# server of Microsoft.
+//! What is special about the servers for C#, above all `roslyn-language-server` of Microsoft.
 //!
-//! It loads the projects of a solution with MSBuild and keeps them. A new or deleted source file
+//! That one loads the projects of a solution with MSBuild and keeps them. A new or deleted source file
 //! only counts once its project was loaded again, which the server does if the project file was
 //! changed, but not on its own.
 
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde_json::{json, Value};
+
 use crate::daemon::registry::{find_executable_in_dir, ResolvedServer};
-use crate::daemon::root::find_manifest;
+use crate::daemon::root::{find_manifest, is_path_within_root, resolve_parent_dirs};
 use crate::daemon::sync::FileChangeType;
+use crate::error::{CallwakeError, Result};
+use crate::lsp::client::LspClient;
 use crate::lsp::uri::display_path;
+
+/// Request for the projects that a file belongs to, which `roslyn-language-server` answers.
+const CONTEXTS_REQUEST: &str = "textDocument/_vs_getProjectContexts";
 
 /// The variable with the directory of .NET for programs that need it.
 pub const ROOT_ENV: &str = "DOTNET_ROOT";
@@ -88,6 +97,16 @@ pub fn effect_of(path: &Path, change: FileChangeType, root: &Path) -> Effect {
     }
 }
 
+/// Returns true if a server that loads a solution as a whole has to do that again after a change of
+/// the file at `path`, which `csharp-ls` does at some time later without a word about it.
+pub fn outdates_solution(path: &Path, change: FileChangeType, root: &Path) -> bool {
+    match effect_of(path, change, root) {
+        Effect::None => false,
+        Effect::Reload(_) => path.extension().is_some_and(|extension| extension != "cs"),
+        Effect::Restart => true,
+    }
+}
+
 /// Reads from a message in the log of the server how long it took to load projects again, such as
 /// `[LanguageServerProjectSystem] Completed (re)load of 1 project(s) in 00:00:01.2789283`. The
 /// words depend on the language of the user.
@@ -103,9 +122,136 @@ pub fn reload_time(message: &str) -> Option<Duration> {
     Some(Duration::from_secs(u64::from(hours * 60 + minutes) * 60) + rest)
 }
 
+/// Projects to look at for one that could not be loaded.
+const MAX_PROJECTS: usize = 200;
+
+/// What `csharp-ls` writes into its log before a project that it could not load.
+const FAILED_IN_MSBUILD: &str = "[Failure] Msbuild failed when processing the file";
+
+/// Reads from a message in the log of the server which project it is about, and what is said after
+/// its name, such as `[LanguageServerProjectSystem] Error while loading /a/a.csproj: Not found.` or
+/// `[Failure] Msbuild failed when processing the file '/a/a.csproj' with message: Not found.`
+fn project_in(message: &str) -> Option<(&str, &str)> {
+    const END: &str = ".csproj";
+    let mut parts = ["[LanguageServerProjectSystem]", FAILED_IN_MSBUILD].into_iter();
+    let (_, text) = parts.find_map(|start| message.split_once(start))?;
+    let start = match text.find(":\\") {
+        Some(colon) => colon.checked_sub(1)?,
+        None => text.find('/')?,
+    };
+    let path = text.get(start..)?;
+    let end = path.find(END)? + END.len();
+    Some((path.get(..end)?, path.get(end..)?))
+}
+
+/// Projects that the server could not load, with the reason. It then takes each file in them on its
+/// own, and does not know the types in it.
+#[derive(Debug, Clone, Default)]
+pub struct FailedProjects(HashMap<PathBuf, String>);
+
+impl FailedProjects {
+    pub fn note(&mut self, is_error: bool, message: &str) {
+        let Some((project, rest)) = project_in(message) else {
+            return;
+        };
+        let project = PathBuf::from(project);
+        if is_error || message.contains(FAILED_IN_MSBUILD) {
+            let rest = rest.trim_start_matches("' with message");
+            let reason = rest.trim_start_matches(':').lines().next();
+            self.0
+                .insert(project, reason.unwrap_or_default().trim().to_string());
+        } else {
+            self.0.remove(&project);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns why the project that the file at `path` belongs to was not loaded, or one that it
+    /// refers to.
+    pub fn problem_for(&self, path: &Path) -> Option<String> {
+        let mut dirs = path.ancestors().skip(1);
+        let mut projects = vec![dirs.find_map(|dir| find_manifest(dir, "*.csproj"))?];
+        let mut next = 0;
+        while let Some(project) = projects.get(next).filter(|_| next < MAX_PROJECTS).cloned() {
+            let is_same = |other: &Path| {
+                is_path_within_root(other, &project) && is_path_within_root(&project, other)
+            };
+            if let Some((_, reason)) = self.0.iter().find(|(failed, _)| is_same(failed)) {
+                let name = project.file_name().unwrap_or_default().to_string_lossy();
+                return Some(format!("{name}: {reason}"));
+            }
+            let text = fs::read_to_string(&project).unwrap_or_default();
+            for path in references_in(&text, &project) {
+                if !projects.contains(&path) {
+                    projects.push(path);
+                }
+            }
+            next += 1;
+        }
+        None
+    }
+}
+
+impl LspClient {
+    /// Returns true if the server has no project with the file at `uri`. It then only looks at its
+    /// syntax, without saying so.
+    pub(super) async fn is_in_no_csharp_project(&self, uri: &str) -> Result<bool> {
+        let document = json!({ "uri": uri });
+        let params = json!({ "_vs_textDocument": document, "textDocument": document });
+        match self.request(CONTEXTS_REQUEST, params).await {
+            Ok(answer) => Ok(has_only_strays(&answer)),
+            // Other servers take it for a part of the project.
+            Err(CallwakeError::LspRpc { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn has_only_strays(answer: &Value) -> bool {
+    let contexts = answer["_vs_projectContexts"].as_array();
+    contexts.is_some_and(|contexts| {
+        let mut contexts = contexts.iter();
+        contexts.len() > 0 && contexts.all(|context| context["_vs_is_miscellaneous"] == true)
+    })
+}
+
+/// Returns the projects that the one at `path` refers to according to its `text`.
+fn references_in(text: &str, path: &Path) -> Vec<PathBuf> {
+    let dir = path.parent().unwrap_or(path);
+    let references = text.split("<ProjectReference").skip(1);
+    let included = references.filter_map(|rest| {
+        let (attributes, _) = rest.split_once('>')?;
+        let (_, value) = attributes.split_once("Include=")?;
+        let quote = value.chars().next()?;
+        let (name, _) = value.get(1..)?.split_once(quote)?;
+        // Written like on Windows everywhere. The server does not follow links either.
+        resolve_parent_dirs(&dir.join(name.replace('\\', "/")))
+    });
+    included.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_without_a_project_are_told_by_the_server() {
+        let strays = |kinds: &[bool]| {
+            let contexts = kinds
+                .iter()
+                .map(|kind| json!({ "_vs_is_miscellaneous": kind }));
+            has_only_strays(&json!({ "_vs_projectContexts": contexts.collect::<Value>() }))
+        };
+        assert!(strays(&[true]));
+        assert!(!strays(&[false]));
+        // The same file can be in several projects.
+        assert!(!strays(&[true, false]));
+        assert!(!strays(&[]));
+        assert!(!has_only_strays(&Value::Null));
+    }
     use crate::daemon::registry::ResolutionSource;
 
     #[test]
@@ -139,6 +285,7 @@ mod tests {
             path_env: Some(dir.join(bin).into_os_string()),
             environment: Vec::new(),
             trust: None,
+            custom: None,
         };
         assert_eq!(root_in_path(&server("script")), Some(dir.join("script")));
         let brew = Some(dir.join("brew/libexec"));
@@ -149,6 +296,51 @@ mod tests {
         let mut with_root = server("script");
         with_root.environment = vec![(ROOT_ENV.into(), "/opt/dotnet".into())];
         assert_eq!(missing_root(&with_root), None);
+    }
+
+    #[test]
+    fn projects_that_could_not_be_loaded_are_known() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("my shop");
+        for name in ["App/App.csproj", "Shop/Shop.csproj"] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let project = root.join("Shop").join("Shop.csproj");
+        let message = |words: &str, rest: &str| {
+            let project = project.display();
+            format!("[initialized] [LanguageServerProjectSystem] {words} {project}{rest}")
+        };
+        let mut failed = FailedProjects::default();
+        failed.note(false, &message("Loading", "..."));
+        assert!(failed.is_empty());
+        failed.note(
+            true,
+            &message("Error while loading", ": Data is invalid.\nMore"),
+        );
+        let problem = failed.problem_for(&root.join("Shop/Features/Order.cs"));
+        assert_eq!(problem.as_deref(), Some("Shop.csproj: Data is invalid."));
+        let program = root.join("App/Program.cs");
+        assert_eq!(failed.problem_for(&program), None);
+        let reference = "<Project><ItemGroup><ProjectReference Include=\"..\\Shop\\Shop.csproj\" /></ItemGroup></Project>";
+        fs::write(root.join("App/App.csproj"), reference).unwrap();
+        let problem = failed.problem_for(&program);
+        assert_eq!(problem.as_deref(), Some("Shop.csproj: Data is invalid."));
+        failed.note(true, "[Other] Error while loading /a/App.csproj: No.");
+        failed.note(false, &message("Successfully completed load of", ""));
+        assert!(failed.is_empty());
+
+        // The other server writes this as a mere note.
+        let project = project.display();
+        let message = format!(
+            "csharp-ls: msbuildWorkspace.Diagnostics: [Failure] Msbuild failed when processing \
+             the file '{project}' with message: Data is invalid. Line 1."
+        );
+        failed.note(false, &message);
+        let problem = failed.problem_for(&program);
+        let expected = "Shop.csproj: Data is invalid. Line 1.";
+        assert_eq!(problem.as_deref(), Some(expected));
     }
 
     #[test]
@@ -178,6 +370,16 @@ mod tests {
         let effect = |path: &str, change| effect_of(&root.join(path), change, root);
         let reload = Effect::Reload(project);
         assert_eq!(effect("app/deep/New.cs", Created), reload);
+        for (path, expected) in [
+            ("app/deep/New.cs", false),
+            ("app/app.csproj", true),
+            ("app/obj/project.assets.json", true),
+            ("Directory.Build.props", true),
+            ("README.md", false),
+        ] {
+            let outdates = outdates_solution(&root.join(path), Changed, root);
+            assert_eq!(outdates, expected, "{path}");
+        }
         assert_eq!(effect("app/deep/Old.cs", Deleted), reload);
         assert_eq!(effect("app/App.csproj", Changed), reload);
         assert_eq!(effect("app/obj/project.assets.json", Changed), reload);

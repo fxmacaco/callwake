@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use tokio::task::spawn_blocking;
+use tokio::time::Instant;
 
 use crate::daemon::files::{read_file, read_source_text, MAX_FILE_BYTES};
 use crate::daemon::root::Language;
 use crate::error::Result;
 use crate::lsp::diagnostics::DiagnosticItem;
+use crate::lsp::fuzzy::names_in;
 use crate::lsp::masking::mask_non_code;
 use crate::lsp::verdict::CheckStatus;
 use crate::tools::callers::uses_of;
@@ -66,14 +68,15 @@ pub async fn execute_delete(
     if !is_own_source(&file, &root) {
         return Err(refused("the file is not part of the project itself"));
     }
-    let uses = uses_of(backend, &file, symbol, line_hint, &root).await?;
+    let started = Instant::now();
+    let uses = uses_of(backend, &file, symbol, line_hint, &root, started).await?;
     if uses.indexing {
         return Err(refused(
-            "the language server is still loading the project and may not know all uses yet; \
-             retry in a moment",
+            "the language server does not know the whole project yet, so that uses may be missing; \
+             retry in a moment, and look at the build files if that does not help",
         ));
     }
-    let (symbols, _) = symbols_of(backend, &file, &root).await?;
+    let (symbols, _) = symbols_of(backend, &file, &root, Some(started)).await?;
     let text = read_source_text(&file)?;
     let language = Language::from_path(&file)?;
     let found = Definition::find(&symbols, &uses.name, uses.line).ok_or_else(|| {
@@ -99,7 +102,7 @@ pub async fn execute_delete(
             continue;
         }
         if is_c && !others.iter().any(|(path, ..)| *path == found_use.file) {
-            let (symbols, _) = symbols_of(backend, &found_use.file, &root).await?;
+            let (symbols, _) = symbols_of(backend, &found_use.file, &root, Some(started)).await?;
             let text = read_source_text(&found_use.file)?;
             others.push((found_use.file.clone(), symbols, text));
         }
@@ -118,6 +121,9 @@ pub async fn execute_delete(
     }
     used.sort();
     used.dedup();
+    if let Some(gap) = uses.gap.filter(|_| used.is_empty()) {
+        return Err(refused(gap));
+    }
 
     let cwd = std::env::current_dir().ok();
     let display = |path: &Path| format_path_display(path, cwd.as_deref());
@@ -326,8 +332,9 @@ impl<'a> Definition<'a> {
         let is_value = !self.symbol.is_function() && !self.symbol.is_container();
         let is_function = ["=>", "function", "lambda", "func"]
             .iter()
-            .any(|sign| own.contains(sign));
-        if is_value && own.contains('(') && !is_function {
+            .any(|sign| own.contains(sign))
+            || ["fn", "proc"].iter().any(|word| contains_word(&own, word));
+        if is_value && calls_something(&own, language) && !is_function {
             return Err(format!(
                 "code runs to compute '{name}', which may matter to others"
             ));
@@ -346,22 +353,46 @@ impl<'a> Definition<'a> {
         let name_line = (self.symbol.name_line as usize).min(code.len());
         let first = name_line.saturating_sub(MAX_ANNOTATION_LINES);
         let above = code[first..name_line].iter().rev();
-        let is_annotated = language == Language::Java
-            && above
+        let mark = match language {
+            Language::Java => Some("@Override"),
+            Language::Dart => Some("@override"),
+            Language::Php => Some("Override"),
+            Language::Elixir => Some("@impl"),
+            _ => None,
+        };
+        // Where the annotations of something else begin.
+        let ends = |line: &str| {
+            line.ends_with([';', '}', '{'])
+                || (language == Language::Elixir
+                    && (line == "end" || line.ends_with(" do") || line.contains(" do:")))
+        };
+        let is_annotated = mark.is_some_and(|mark| {
+            above
                 .map(|line| line.as_ref().trim())
                 .enumerate()
-                .take_while(|(at, line)| *at == 0 || !line.ends_with([';', '}', '{']))
-                .any(|(_, line)| line.contains("@Override"));
-        let own = code[name_line.saturating_sub(1)..].iter();
-        let own: Vec<&str> = own.take(MAX_ANNOTATION_LINES).map(AsRef::as_ref).collect();
-        let own = own.join("\n");
-        let head = own.split(['{', ';']).next().unwrap_or_default();
+                .take_while(|(at, line)| *at == 0 || !ends(line))
+                .any(|(_, line)| line.contains(mark))
+        });
+        let head = if matches!(language, Language::C | Language::Cpp) {
+            let own = code[name_line.saturating_sub(1)..].iter();
+            let own: Vec<&str> = own.take(MAX_ANNOTATION_LINES).map(AsRef::as_ref).collect();
+            let own = own.join("\n");
+            own.split(['{', ';']).next().unwrap_or_default().to_string()
+        } else {
+            // It comes before the name.
+            let start =
+                (self.symbol.start_line as usize).clamp(first + 1, name_line.max(first + 1));
+            let own = code.get(start - 1..name_line).unwrap_or_default();
+            own.iter()
+                .map(|line| format!("{}\n", line.as_ref()))
+                .collect()
+        };
         let in_trait = language == Language::Rust
             && self
                 .around
                 .last()
                 .is_some_and(|around| around.name.contains(" for "));
-        is_annotated || contains_word(head, "override") || in_trait
+        is_annotated || contains_word(&head, "override") || in_trait
     }
 
     /// Returns the first and last line, with the comments, decorators and attributes that belong to
@@ -373,6 +404,38 @@ impl<'a> Definition<'a> {
         let first = attached_above(&lines, &code, self.symbol.start_line as usize - 1, language);
         let first = u32::try_from(first + 1).unwrap_or(self.symbol.start_line);
         (first, self.symbol.end_line)
+    }
+}
+
+/// Returns true if `code`, which gives something a value, may call a function or run a command for
+/// it. Not every language needs parentheses for that.
+fn calls_something(code: &str, language: Language) -> bool {
+    if code.contains('(') {
+        return true;
+    }
+    match language {
+        Language::Bash => code.contains('`'),
+        Language::PowerShell => {
+            let is_command = |value: &str| {
+                let value = value.trim_start();
+                value.starts_with(|c: char| c.is_alphabetic() || matches!(c, '&' | '.'))
+            };
+            code.contains('|') || code.split('=').skip(1).any(is_command)
+        }
+        Language::Ruby => names_in(code, language).any(|(start, name)| {
+            let before = code[..start].chars().next_back();
+            let after = code[start + name.len()..].chars().next();
+            match before {
+                Some('.') => !matches!(name, "freeze" | "dup"),
+                Some(':' | '@' | '$') => false,
+                _ => {
+                    name.starts_with(char::is_lowercase)
+                        && after != Some(':')
+                        && !matches!(name, "nil" | "true" | "false" | "self")
+                }
+            }
+        }),
+        _ => false,
     }
 }
 
@@ -390,6 +453,21 @@ fn attached_above(lines: &[&str], code: &[&str], start: usize, language: Languag
     };
     let is_mark = |line: &str| {
         let line = line.trim_start();
+        if language == Language::Elixir {
+            // The others are constants of the module.
+            let about = [
+                "@doc",
+                "@spec",
+                "@impl",
+                "@deprecated",
+                "@since",
+                "@dialyzer",
+            ];
+            return about.iter().any(|mark| line.starts_with(mark));
+        }
+        if language == Language::Ruby {
+            return is_signature(line);
+        }
         ["@", "#[", "[[", "template"]
             .iter()
             .any(|mark| line.starts_with(mark))
@@ -406,6 +484,21 @@ fn attached_above(lines: &[&str], code: &[&str], start: usize, language: Languag
             break;
         }
         if !is_comment(at) {
+            if language == Language::Elixir && lines[at].trim() == "\"\"\"" {
+                // The end of a longer text, which starts behind its mark.
+                let start = (0..at).rfind(|line| lines[*line].trim_end().ends_with("\"\"\""));
+                at = start.unwrap_or(at);
+            }
+            if language == Language::Ruby && matches!(code[at].trim(), "end" | "}") {
+                // The end of a longer signature.
+                let start = (0..at).rfind(|line| {
+                    let line = code[*line].trim();
+                    is_signature(line) || matches!(line, "" | "end" | "}")
+                });
+                at = start
+                    .filter(|start| is_signature(code[*start]))
+                    .unwrap_or(at);
+            }
             // An argument list may take several lines.
             let mut open = depth(at);
             while open > 0 && at > 0 {
@@ -424,6 +517,12 @@ fn attached_above(lines: &[&str], code: &[&str], start: usize, language: Languag
         }
     }
     kept
+}
+
+/// Tells whether a line of Ruby begins what Sorbet has to know about the method below.
+fn is_signature(line: &str) -> bool {
+    let rest = line.trim_start().strip_prefix("sig").unwrap_or_default();
+    rest.starts_with(['{', '(']) || rest.starts_with(" {") || rest.starts_with(" do")
 }
 
 /// Returns the changes that remove the lines in `places`, which are 1-based and inclusive.
@@ -520,7 +619,8 @@ fn without_lines(text: &str, ranges: &[(usize, usize)]) -> String {
         let after = (end..lines.len()).find(|at| keep[*at] && !is_blank(*at));
         let closes = after.is_none_or(|at| {
             let line = lines[at].trim_start();
-            line.starts_with(['}', ')', ']'])
+            let word = line.split(|c: char| !c.is_alphanumeric()).next();
+            line.starts_with(['}', ')', ']']) || matches!(word, Some("end" | "fi" | "done"))
         });
         if closes {
             // Nothing follows that a blank line could separate.
@@ -531,7 +631,10 @@ fn without_lines(text: &str, ranges: &[(usize, usize)]) -> String {
                 keep[at] = false;
             }
         }
-        if closes || before.is_none_or(|at| is_blank(at) || lines[at].trim_end().ends_with('{')) {
+        let indentation = |at: usize| lines[at].len() - lines[at].trim_start().len();
+        // The line before is where the block starts that it was in.
+        let opens = |at: usize| after.is_some_and(|after| indentation(at) < indentation(after));
+        if closes || before.is_none_or(|at| is_blank(at) || opens(at)) {
             keep[end..after.unwrap_or(lines.len())].fill(false);
         }
     }
@@ -599,6 +702,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::tools::outline::Word;
 
     fn symbol(
         name: &str,
@@ -607,6 +711,7 @@ mod tests {
         children: Vec<OutlineSymbol>,
     ) -> OutlineSymbol {
         OutlineSymbol {
+            word: Word::of(name, kind, Language::Rust),
             name: name.to_string(),
             kind: kind.to_string(),
             detail: None,
@@ -648,6 +753,15 @@ mod tests {
             without_lines(class, &[(3, 4)]),
             "class A {\r\n  a() {}\r\n}\r\n"
         );
+        let text = "module A\n  def a\n  end\n\n  def b\n  end\nend\n";
+        assert_eq!(
+            without_lines(text, &[(1, 4)]),
+            "module A\n  def b\n  end\nend\n"
+        );
+        assert_eq!(
+            without_lines(text, &[(4, 6)]),
+            "module A\n  def a\n  end\nend\n"
+        );
         // Two blank lines, as usual in Python.
         assert_eq!(without_lines("a\n\n\nb\n\n\nc\n", &[(3, 4)]), "a\n\n\nc\n");
     }
@@ -681,6 +795,17 @@ mod tests {
             1
         );
         assert_eq!(above("int f();", Language::Cpp), 0);
+        let text = "x\n@rate 5\n@doc \"\"\"\nText.\n\"\"\"\n@spec f(integer()) :: integer()\ndef f(x), do: x";
+        assert_eq!(above(text, Language::Elixir), 2);
+        assert_eq!(
+            above("x = 1\n\n-- Text.\nlocal function f()", Language::Lua),
+            2
+        );
+        let text = "def a\nend\n\n# Text.\nsig { void }\ndef f";
+        assert_eq!(above(text, Language::Ruby), 3);
+        let text = "def a\nend\nsig(:final) do\n  params(\n    x: A\n  ).void\nend\ndef f";
+        assert_eq!(above(text, Language::Ruby), 2);
+        assert_eq!(above("def a\nend\ndef f", Language::Ruby), 2);
     }
 
     #[test]
@@ -714,10 +839,70 @@ mod tests {
             vec![symbol("f()", "method", (3, 3), Vec::new())],
         );
         assert!(check(&[class], 3, text, Language::Java).contains("others may call"));
+        for (text, language, expected) in [
+            (
+                "module A do\n  @impl true\n  def f(x) do\n  end\nend\n",
+                Language::Elixir,
+                true,
+            ),
+            (
+                "module A do\n  @impl true\n  def g, do: 1\n  def f(x) do\nend\n",
+                Language::Elixir,
+                false,
+            ),
+            (
+                "class A:\n  val a = 1\n  override def f(): Int = 1\n",
+                Language::Scala,
+                true,
+            ),
+            (
+                "class A:\n  val a = 1\n  def f(): Int = 1\n  override def g = 2\n",
+                Language::Scala,
+                false,
+            ),
+            (
+                "<?php\nclass A {\n  #[\\Override]\n  function f() {}\n}\n",
+                Language::Php,
+                true,
+            ),
+        ] {
+            let line = text.lines().position(|line| line.contains(" f(")).unwrap();
+            let line = u32::try_from(line + 1).unwrap();
+            let f = symbol("f", "method", (line, line), Vec::new());
+            let found = Definition::find(std::slice::from_ref(&f), "f", line).unwrap();
+            let code = mask_non_code(text, language);
+            let code: Vec<&str> = code.lines().collect();
+            assert_eq!(found.is_replacement(&code, language), expected, "{text}");
+        }
         let text = "impl Drop for A {\n    fn drop(&mut self) {}\n}\n";
         let methods = vec![symbol("drop", "method", (2, 2), Vec::new())];
         let block = symbol("impl Drop for A", "object", (1, 3), methods);
         assert!(check(&[block], 2, text, Language::Rust).contains("others may call"));
+    }
+
+    #[test]
+    fn commands_need_no_parentheses() {
+        for (text, language, expected) in [
+            ("$rate = 5", Language::PowerShell, false),
+            ("$rate = $base", Language::PowerShell, false),
+            ("$names = @{ a = 1; b = '' }", Language::PowerShell, false),
+            ("$rate = Get-Rate", Language::PowerShell, true),
+            ("$rate = & $command", Language::PowerShell, true),
+            ("$rate = $all | Out-Null", Language::PowerShell, true),
+            ("RATE=5", Language::Bash, false),
+            ("RATE=$BASE", Language::Bash, false),
+            ("RATE=`rate`", Language::Bash, true),
+            ("RATE=$(rate)", Language::Bash, true),
+            ("RATE = 5", Language::Ruby, false),
+            ("NAMES = [1, nil].freeze", Language::Ruby, false),
+            ("RATES = { low: 1, :high => OTHER }", Language::Ruby, false),
+            ("RATE = compute 5", Language::Ruby, true),
+            ("RATE = Config.rate", Language::Ruby, true),
+            ("local rate = 5", Language::Lua, false),
+            ("local rate = compute(5)", Language::Lua, true),
+        ] {
+            assert_eq!(calls_something(text, language), expected, "{text}");
+        }
     }
 
     #[test]

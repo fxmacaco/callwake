@@ -4,7 +4,7 @@
 //! for it. Without that, it has to guess where headers are, and finds uses of a symbol only in files
 //! that are open.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs};
@@ -13,14 +13,16 @@ use serde_json::{json, Value};
 use tokio::time::timeout;
 
 use crate::daemon::files::read_source_text;
-use crate::daemon::registry::{find_executable_in_dir, ResolvedServer};
+use crate::daemon::registry::{find_executable_in_dir, version_output, ResolvedServer};
 use crate::daemon::sync::ContentId;
 use crate::error::{CallwakeError, DaemonError, Result};
 use crate::lsp::client::LspClient;
+use crate::lsp::diagnostics::DiagnosticsStore;
 use crate::lsp::readiness::ReadinessSignal;
 use crate::lsp::settle::DiagnosticsTarget;
-use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix};
+use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix, uri_to_path};
 use crate::lsp::verdict::Verdict;
+use crate::tools::format_path_display;
 use crate::tools::sources::has_source_file;
 
 /// Code of the error about a header that does not exist.
@@ -103,6 +105,7 @@ pub fn initialization_options(server: &ResolvedServer) -> Value {
 /// Returns the arguments that `server` gets besides those of the user.
 pub fn extra_args(server: &ResolvedServer) -> Vec<String> {
     let mut args = vec!["--log=error".to_string()];
+    args.extend(no_limits(version_of(server)));
     // The project says with which options to run the compiler, and some of these load code.
     if server.trust.as_ref().is_none_or(|trust| trust.is_trusted()) {
         let compilers: Vec<String> = find_programs(server, &COMPILERS)
@@ -115,7 +118,39 @@ pub fn extra_args(server: &ResolvedServer) -> Vec<String> {
             args.push(format!("--query-driver={}", compilers.join(",")));
         }
     }
+    // It does not start with the same one twice.
+    let name = |arg: &str| {
+        arg.trim_start_matches('-')
+            .split('=')
+            .next()
+            .map(str::to_string)
+    };
+    let own: Vec<_> = server.args.iter().map(|arg| name(arg)).collect();
+    args.retain(|arg| !own.contains(&name(arg)));
     args
+}
+
+/// Returns the first number of the version of `server`.
+fn version_of(server: &ResolvedServer) -> Option<u32> {
+    let output = version_output(&server.executable, server.environment.clone())?;
+    major_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn major_version(output: &str) -> Option<u32> {
+    let (_, version) = output.split_once("clangd version ")?;
+    version.split('.').next()?.trim().parse().ok()
+}
+
+/// Returns the options that keep `clangd` from leaving out references beyond the first 1,000, and
+/// from refusing to rename something in more than 50 files. Older versions do not start with them.
+/// Those of Apple count ahead of the others.
+fn no_limits(version: Option<u32>) -> impl Iterator<Item = String> {
+    let options = [(14, "--limit-references=0"), (16, "--rename-file-limit=0")];
+    let is_known = move |since: u32| version.is_some_and(|version| version >= since);
+    let known = options
+        .into_iter()
+        .filter(move |(since, _)| is_known(*since));
+    known.map(|(_, option)| option.to_string())
 }
 
 /// Returns compiler options for files that nothing else is known about.
@@ -223,6 +258,28 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
     let size = metadata.len();
     let content = (size <= MAX_COMPARED_BYTES).then(|| ContentId::of_file(path));
     Some((size, metadata.modified().ok(), content.flatten()))
+}
+
+/// Returns what to say if uses may be missing from `known`, because the server leaves out parts of
+/// files that it does not understand. All `opened` files mention the name.
+pub(crate) fn hidden_uses(
+    store: &DiagnosticsStore,
+    opened: &[String],
+    known: &Value,
+    root: &Path,
+) -> Option<String> {
+    let known = known.as_array().into_iter().flatten();
+    let known: HashSet<&str> = known.filter_map(|at| at["uri"].as_str()).collect();
+    let is_hidden = |uri: &&String| !known.contains(uri.as_str()) && store.has_pushed_error(uri);
+    let mut hidden = opened.iter().filter(is_hidden);
+    let first = format_path_display(&uri_to_path(hidden.next()?).ok()?, Some(root));
+    let files = match hidden.count() {
+        0 => format!("{first} has errors and mentions"),
+        others => format!("{first} and {others} more have errors and mention"),
+    };
+    Some(format!(
+        "{files} this name without a known use, so uses may be missing"
+    ))
 }
 
 impl LspClient {
@@ -417,6 +474,39 @@ mod tests {
     use super::*;
     use crate::daemon::registry::{GlobalConfig, ResolutionSource};
     use crate::daemon::trust::WorkspaceTrust;
+    use crate::lsp::diagnostics::DiagnosticItem;
+    use crate::lsp::uri::path_to_uri;
+
+    #[test]
+    fn uses_in_files_with_errors_may_be_hidden() {
+        let uris: Vec<String> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| path_to_uri(&env::temp_dir().join(format!("{name}.cpp"))).unwrap())
+            .collect();
+        let item = |severity: u8| {
+            let position = json!({ "line": 0, "character": 0 });
+            json!({
+                "range": { "start": position, "end": position },
+                "severity": severity, "message": "no member named 'x'"
+            })
+        };
+        let mut store = DiagnosticsStore::default();
+        for (uri, severity) in [(&uris[0], 1), (&uris[1], 2), (&uris[2], 1)] {
+            let item = DiagnosticItem::from_lsp_value(uri.clone(), &item(severity)).unwrap();
+            store.update_push(uri.clone(), None, vec![item]);
+        }
+        let known = |uris: &[&String]| {
+            let places = uris.iter().map(|uri| json!({ "uri": uri }));
+            places.collect::<Value>()
+        };
+        let root = env::temp_dir();
+        let hidden = |known: &Value| hidden_uses(&store, &uris, known, &root);
+        let one = hidden(&known(&[&uris[2]])).unwrap();
+        assert!(one.starts_with("a.cpp has errors and mentions"), "{one}");
+        let both = hidden(&known(&[])).unwrap();
+        assert!(both.starts_with("a.cpp and 1 more have errors"), "{both}");
+        assert_eq!(hidden(&known(&[&uris[0], &uris[2]])), None);
+    }
 
     #[test]
     fn compilers_are_only_asked_in_trusted_projects() {
@@ -440,6 +530,7 @@ mod tests {
             path_env: Some(bin.into()),
             environment: Vec::new(),
             trust: Some(WorkspaceTrust::new(&project, &GlobalConfig::default())),
+            custom: None,
         };
         assert_eq!(extra_args(&server), ["--log=error"]);
         let trusted = GlobalConfig {
@@ -449,6 +540,24 @@ mod tests {
         server.trust = Some(WorkspaceTrust::new(&project, &trusted));
         let expected = format!("--query-driver={}", display_path(&gcc));
         assert_eq!(extra_args(&server)[1..], [expected]);
+    }
+
+    #[test]
+    fn limits_are_only_lifted_if_the_version_allows_it() {
+        for (output, version) in [
+            ("clangd version 22.1.0 (https://x)\nPlatform: a\n", Some(22)),
+            ("Ubuntu clangd version 14.0.0-1ubuntu1.1\n", Some(14)),
+            (
+                "Apple clangd version 17.0.0 (clangd-1700.0.13.3)\n",
+                Some(17),
+            ),
+            ("rustup 1.28\n", None),
+        ] {
+            assert_eq!(major_version(output), version, "{output}");
+        }
+        let count = |version| no_limits(version).count();
+        assert_eq!([None, Some(13), Some(14)].map(count), [0, 0, 1]);
+        assert_eq!([Some(15), Some(16), Some(22)].map(count), [1, 2, 2]);
     }
 
     #[test]

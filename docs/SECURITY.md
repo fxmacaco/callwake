@@ -24,7 +24,10 @@ A workspace is the directory of the project and everything around it up to the r
 | The Python interpreter that servers get instead is not a link into an untrusted workspace. Without any on your `PATH`, they get a path that nobody can create. | `interpreters_linked_from_the_workspace_are_not_used`, `nobody_can_provide_a_missing_interpreter` |
 | A result that differs because the project's own TypeScript or Python environment was left out is `partial` and says so. | `results_without_the_tools_of_the_project_are_not_complete` |
 | Trusted workspaces use their own tools. | `trusted_workspaces_use_their_own_tools` |
-| `jdtls` and `kotlin-lsp` run the Gradle or Maven build of a project, and `roslyn-language-server` and `csharp-ls` its MSBuild files, so they do not start for an untrusted one. | `builds_only_run_in_trusted_projects`, `builds_of_other_languages_only_run_in_trusted_projects` |
+| Servers that run the build of a project, or other code of it, to load it do not start for an untrusted one: `jdtls`, `kotlin-lsp`, `roslyn-language-server`, `csharp-ls`, `expert`, `sourcekit-lsp`, `metals`, `zls`, `ruby-lsp` and `sorbet`. | `builds_only_run_in_trusted_projects`, `builds_of_other_languages_only_run_in_trusted_projects` |
+| The TypeScript server only loads the plugins for components of Vue and Svelte, which run in it, in a trusted workspace. | `extensions_are_only_loaded_if_they_can_and_may_be` |
+| A Dart project that would have the analyzer load a plugin is not analyzed unless you trust it. | `plugins_of_untrusted_projects_are_found` |
+| PHP tools, such as PHPStan, that a project has `phpantom_lsp` start, and rules of its own for PSScriptAnalyzer, do not run. | `tools_of_the_project_are_switched_off`, `rules_of_untrusted_projects_cannot_run` |
 | `callwake tests` and `review` only name the tests of an untrusted workspace, and do not run them. This includes builds with Gradle, Maven, CMake and `dotnet`. | `affected_tests_are_named_and_only_run_in_trusted_projects`, `nothing_runs_in_projects_that_are_not_trusted` |
 | `review` asks git what has changed. No program that the settings of a repository name runs for that, such as external diffs, filters, hooks and file system monitors. | `repositories_cannot_make_git_run_programs` |
 | `clangd` only starts a compiler to ask for its headers in a trusted workspace, and only one from your `PATH`. | `compilers_are_only_asked_in_trusted_projects` |
@@ -39,7 +42,8 @@ A `callwake.toml` inside a repository can select a server, but never introduce a
 | Claim | Proof |
 | --- | --- |
 | `cmd`, `exec`, `shell` and `args` are rejected. | `rejects_shell_or_args_in_repo_config` |
-| `preset` only accepts the built-in servers: `vtsls`, `tsc`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer`, `gopls`, `jdtls`, `kotlin-lsp`, `roslyn-language-server`, `csharp-ls` and `clangd`. | `rejects_unknown_preset_in_repo_config` |
+| `preset` only accepts the built-in servers: `vtsls`, `tsc`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer`, `gopls`, `jdtls`, `kotlin-lsp`, `roslyn-language-server`, `csharp-ls`, `clangd`, and those of the other [languages](CONFIGURATION.md#language-servers). | `rejects_unknown_preset_in_repo_config` |
+| Only your own configuration can [add a language](CONFIGURATION.md#other-languages), because that names a command. Its server only starts in trusted workspaces, unless you say that it never runs code of a project. | `repositories_cannot_add_a_language`, `only_the_extension_and_the_command_are_required` |
 | `command` and `binary` only accept an absolute path that you have listed in `allowlisted_binaries` in your own configuration. | `rejects_arbitrary_command_in_repo_config`, `permits_binary_explicitly_allowlisted_in_global_config` |
 | The path that you listed is the one that starts, even if the repository names a link to it. | `repositories_cannot_move_an_allowlisted_binary` |
 | A workspace cannot stand in for your own configuration, not even if you have no home directory. | `workspaces_cannot_provide_the_configuration_of_the_user` |
@@ -132,7 +136,7 @@ Callwake sends no telemetry. Only `update`, `doctor` and `ui` connect to GitHub,
 | It rejects foreign `Host` headers and cross-site requests to reset the statistics. | `validates_loopback_hosts_origins_and_fetch_site` |
 | Its page loads nothing from other hosts. | `dashboard_html_is_self_contained_and_carries_the_brand_mark` |
 | `setup` lists what it is going to install and change, and does nothing without your consent. | `setup_changes_nothing_without_consent` |
-| It only downloads `clangd` from GitHub and `jdtls` from the Eclipse Foundation, and only installs archives with the SHA-256 digests that are part of Callwake. | `archives_come_from_their_makers_with_a_checksum`, `other_archives_than_the_known_ones_are_refused` |
+| It only downloads from the makers of a server, which is GitHub for all but `jdtls` of the Eclipse Foundation, and only installs archives with the SHA-256 digests that are part of Callwake. | `archives_come_from_their_makers_with_a_checksum`, `other_archives_than_the_known_ones_are_refused` |
 
 `callwake ui` runs until you stop it and has no authentication. While it runs, other programs on the machine can read the recorded statistics, including workspace paths, and reset them.
 
@@ -141,11 +145,20 @@ Callwake sends no telemetry. Only `update`, `doctor` and `ui` connect to GitHub,
 | Claim | Proof |
 | --- | --- |
 | `callwake update` only installs an archive that matches its SHA-256 digest in the `SHA256SUMS.txt` of the release. | `verifies_archives_against_checksum_file` |
+| It also only installs a release with a signed proof that the release workflow of this repository has built these files on GitHub, for this tag. Without one, or with one for something else, nothing is installed. | `proof_of_a_real_release_is_accepted`, `proof_of_something_else_is_refused`, `forged_proofs_are_refused`, `certificates_of_other_workflows_are_refused` |
 | The release workflow attests where each archive and `SHA256SUMS.txt` were built, and verifies that before it publishes them, unless the repository is private. The job that runs code of dependencies cannot publish. | `releases_are_attested_and_verified_before_they_are_published` |
 | Workflows only use actions pinned to a commit. | `actions_are_pinned_to_commits` |
 | CI checks all dependencies for known vulnerabilities in a job of its own, and accepts only exceptions with a documented reason. | `dependencies_are_audited_in_a_job_of_their_own` |
 
-`SHA256SUMS.txt` comes from the same release as the archives. It detects a damaged or altered download, but not a release that somebody else published. The attestation does: it is signed for the workflow, repository and tag that built the file. Version 0.8.0 has none, because the repository was still private and GitHub only offers attestations for public ones. `callwake update` does not check attestations. You can, with the [GitHub CLI](https://cli.github.com/):
+`SHA256SUMS.txt` comes from the same release as the archives. It detects a damaged or altered download, but not a release that somebody else published. The attestation does: it is signed for the workflow, repository and tag that built the file. Version 0.8.0 has none, because the repository was still private and GitHub only offers attestations for public ones.
+
+Since 1.3.0, a release also has the attestation as a file, and `callwake update` checks it without the help of another program (`src/provenance.rs`). The key of the authority that certifies the workflows of GitHub, Sigstore, is part of Callwake and valid until October 2031. What it compares:
+
+- the certificate is signed by that authority, and was valid when the attestation was made,
+- it was issued to the file `release.yml` of this repository, identified by its number and that of its owner and not only by name, for the tag that is installed, on a machine of GitHub,
+- the attestation is signed with the key of that certificate, and names `SHA256SUMS.txt` or the archive with its SHA-256 digest.
+
+It does not ask the public log of Sigstore whether the attestation is listed there. The install scripts and versions up to 1.2.1 only compare checksums. You can check everything yourself, with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
 gh attestation verify callwake-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz \
@@ -162,7 +175,7 @@ The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace pa
 | --- | --- |
 | The ledger contains no source code, symbol names or results. | `statistics_contain_no_code` |
 | For the hooks of a coding agent, the paths of edited files and the errors that were left are kept for seven days after the last use of the session. | `edits_and_state_are_kept_between_the_events` |
-| What `jdtls` and `kotlin-lsp` know about a project, which includes names from its code, is deleted 30 days after the last use. | `unused_data_is_deleted` |
+| What `jdtls`, `kotlin-lsp` and other servers that are told where to keep their data know about a project, which includes names from its code, is deleted 30 days after the last use. | `unused_data_is_deleted` |
 
 ## Resource limits
 
@@ -183,7 +196,7 @@ The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace pa
 
 ## Not covered
 
-- **What a language server or compiler does itself.** `rust-analyzer` and `cargo` run build scripts and procedural macros, and follow `.cargo/config.toml` and `rust-toolchain.toml`, in every workspace. `gopls` runs `go`. Servers may follow links, read files anywhere, and connect to the network, for example to download type definitions. Callwake only limits which server starts, its environment and what of its answers is shown. `clangd` reads `.clangd` and `compile_commands.json` of the project. Open an untrusted Rust or Go project with the same care as in an editor.
+- **What a language server or compiler does itself.** `rust-analyzer` and `cargo` run build scripts and procedural macros, and follow `.cargo/config.toml` and `rust-toolchain.toml`, in every workspace. `gopls` runs `go`. Servers may follow links, read files anywhere, and connect to the network, for example to download type definitions. Callwake only limits which server starts, its environment and what of its answers is shown. `clangd` reads `.clangd` and `compile_commands.json` of the project. In an untrusted Zig project, `zig` compiles the file without running anything of it. Open an untrusted Rust or Go project with the same care as in an editor.
 - **Programs that you installed yourself.** Whatever is on your `PATH` outside of the workspace is trusted. If you have put a link into a workspace there, as `npm link` does, Callwake does not start it, but a language server could.
 - **Paths within flags and commands.** `RUSTFLAGS` and the like are passed on as they are, and so are relative paths in variables that may hold something else, such as `RUSTC_WRAPPER`.
 - **Memory between two measurements.** It is measured every five seconds.

@@ -3,10 +3,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::task::spawn_blocking;
 
+use crate::daemon::files::read_source_text;
+use crate::daemon::root::Language;
 use crate::error::Result;
 use crate::lsp::encoding::Position;
 use crate::lsp::uri::uri_to_path;
+use crate::tools::dependents::importers_of;
 use crate::tools::path_filter::{is_production_path, split_patterns, PathPattern};
 use crate::tools::tsconfig::split_project_note;
 use crate::tools::{
@@ -143,11 +147,20 @@ pub async fn execute_impact(
         .unwrap_or_default()
         .to_string();
     let (symbol, origin_position) = resolved_symbol(&resp, symbol)?;
+    let mut notes = Vec::from_iter(split_project_note(&abs, &workspace_root));
+    notes.extend(resp["gap"].as_str().map(str::to_string));
+    if Language::from_path(&abs)? == Language::Lua {
+        let file = format_path_display(&abs, Some(&workspace_root));
+        if references.iter().all(|place| place.relative == file) {
+            let (root, symbol) = (workspace_root.clone(), symbol.clone());
+            let find = move || module_note(&abs, &root, &symbol);
+            let note = spawn_blocking(find).await.map_err(std::io::Error::from)?;
+            notes.extend(note);
+        }
+    }
     Ok(ImpactSummary {
         indexing: is_indexing(&resp),
-        notes: split_project_note(&abs, &workspace_root)
-            .into_iter()
-            .collect(),
+        notes,
         ..summarize_impact(
             &symbol,
             origin_uri,
@@ -155,6 +168,28 @@ pub async fn execute_impact(
             references,
             &workspace_root,
             options,
+        )
+    })
+}
+
+/// Returns what is missing in the uses of `symbol` if it is what the Lua file returns. Every file that
+/// requires it gives it a name of its own, which the server does not follow.
+fn module_note(file: &Path, root: &Path, symbol: &str) -> Option<String> {
+    let text = read_source_text(file).ok()?;
+    let last = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    let returned = last.strip_prefix("return ")?.trim_end_matches(';').trim();
+    if returned != symbol {
+        return None;
+    }
+    let users = importers_of(root, file).len();
+    (users > 0).then(|| {
+        let files = if users == 1 {
+            "file requires"
+        } else {
+            "files require"
+        };
+        format!(
+            "{users} other {files} this one, and what is done with {symbol} there is not listed."
         )
     })
 }
@@ -381,6 +416,8 @@ pub fn format_impact_text(summary: &ImpactSummary) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::tools::INDEXING_WARNING;
 
@@ -438,6 +475,31 @@ mod tests {
 
     fn patterns(patterns: &[&str]) -> Vec<String> {
         patterns.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn users_of_a_module_of_lua_are_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        write(".luarc.json", "{}");
+        let money = write(
+            "money.lua",
+            "local money = {}\nlocal tax = 1\nreturn money;\n\n",
+        );
+        assert_eq!(module_note(&money, &root, "money"), None);
+        write("a.lua", "local m = require('money')\nprint(m)\n");
+        let note = module_note(&money, &root, "money").unwrap();
+        assert!(note.starts_with("1 other file requires"), "{note}");
+        write("b.lua", "local n = require(\"money\")\nprint(n)\n");
+        let note = module_note(&money, &root, "money").unwrap();
+        assert!(note.starts_with("2 other files require"), "{note}");
+        // The server follows everything else.
+        assert_eq!(module_note(&money, &root, "tax"), None);
     }
 
     #[test]

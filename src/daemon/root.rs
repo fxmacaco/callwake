@@ -4,184 +4,27 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::files::{read_file, read_text_within};
+use crate::daemon::languages::custom_languages;
+pub use crate::daemon::languages::Language;
 use crate::daemon::sync::is_left_out;
 use crate::error::{CallwakeError, Result};
 use crate::install::resolve_home_dir;
-
-/// Supported primary language families managed by the daemon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Language {
-    TypeScript,
-    JavaScript,
-    Python,
-    Rust,
-    Go,
-    Java,
-    Kotlin,
-    CSharp,
-    C,
-    Cpp,
-}
-
-/// Files that describe a build of Java. Those of a part of a project come with one for the whole.
-const JAVA_MANIFESTS: &[&str] = &[
-    "settings.gradle",
-    "settings.gradle.kts",
-    "build.gradle",
-    "build.gradle.kts",
-    "pom.xml",
-    ".classpath",
-];
-
-/// Those of Kotlin on the JVM, which the same tools build.
-const KOTLIN_MANIFESTS: &[&str] = &[
-    "settings.gradle",
-    "settings.gradle.kts",
-    "build.gradle",
-    "build.gradle.kts",
-    "pom.xml",
-];
-
-impl Language {
-    /// Infers `Language` from a file path extension.
-    pub fn from_path(path: &Path) -> Result<Self> {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .ok_or_else(|| CallwakeError::LanguageUnsupported(path.display().to_string()))?;
-
-        match ext.as_str() {
-            "ts" | "tsx" | "mts" | "cts" => Ok(Self::TypeScript),
-            "js" | "jsx" | "mjs" | "cjs" => Ok(Self::JavaScript),
-            "py" | "pyi" => Ok(Self::Python),
-            "rs" => Ok(Self::Rust),
-            "go" => Ok(Self::Go),
-            "java" => Ok(Self::Java),
-            // Scripts such as `build.gradle.kts` belong to the build.
-            "kt" => Ok(Self::Kotlin),
-            "cs" => Ok(Self::CSharp),
-            "c" => Ok(Self::C),
-            // Headers may belong to either, and C++ understands nearly all of C.
-            "h" | "hh" | "hpp" | "hxx" | "cc" | "cpp" | "cxx" | "inl" | "ipp" => Ok(Self::Cpp),
-            _ => Err(CallwakeError::LanguageUnsupported(
-                path.display().to_string(),
-            )),
-        }
-    }
-
-    /// Returns the LSP `languageId` sent in `textDocument/didOpen`.
-    pub fn lsp_language_id(self, path: &Path) -> &'static str {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
-        match self {
-            Self::TypeScript => match ext.as_deref() {
-                Some("tsx") => "typescriptreact",
-                _ => "typescript",
-            },
-            Self::JavaScript => match ext.as_deref() {
-                Some("jsx") => "javascriptreact",
-                _ => "javascript",
-            },
-            Self::Python => "python",
-            Self::Rust => "rust",
-            Self::Go => "go",
-            Self::Java => "java",
-            Self::Kotlin => "kotlin",
-            Self::CSharp => "csharp",
-            Self::C => "c",
-            Self::Cpp => "cpp",
-        }
-    }
-
-    /// Returns the canonical configuration section name for this language.
-    pub fn config_key(self) -> &'static str {
-        match self {
-            Self::TypeScript | Self::JavaScript => "typescript",
-            Self::Python => "python",
-            Self::Rust => "rust",
-            Self::Go => "go",
-            Self::Java => "java",
-            Self::Kotlin => "kotlin",
-            Self::CSharp => "csharp",
-            Self::C | Self::Cpp => "cpp",
-        }
-    }
-
-    /// Returns the human-readable language identifier.
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::TypeScript => "typescript",
-            Self::JavaScript => "javascript",
-            Self::Python => "python",
-            Self::Rust => "rust",
-            Self::Go => "go",
-            Self::Java => "java",
-            Self::Kotlin => "kotlin",
-            Self::CSharp => "c#",
-            Self::C => "c",
-            Self::Cpp => "c++",
-        }
-    }
-
-    /// Returns the language identifying the server session that handles this one.
-    ///
-    /// One TypeScript server process covers JavaScript too, so both share a session. The same goes
-    /// for C and C++.
-    pub fn session_language(self) -> Self {
-        match self {
-            Self::JavaScript => Self::TypeScript,
-            Self::C => Self::Cpp,
-            other => other,
-        }
-    }
-
-    /// Returns the primary and fallback manifest filenames for this language. A `*` stands for any
-    /// name with this end.
-    pub fn manifests(self) -> (&'static [&'static str], &'static [&'static str]) {
-        match self {
-            Self::TypeScript | Self::JavaScript => {
-                (&["tsconfig.json", "jsconfig.json"], &["package.json"])
-            }
-            Self::Python => (&["pyproject.toml", "pyrightconfig.json"], &[]),
-            Self::Rust => (&["Cargo.toml"], &[]),
-            Self::Go => (&["go.mod"], &[]),
-            Self::Java => (JAVA_MANIFESTS, &[]),
-            Self::Kotlin => (KOTLIN_MANIFESTS, &[]),
-            Self::CSharp => (&["*.sln", "*.slnx"], &["*.csproj"]),
-            Self::C | Self::Cpp => (
-                &["compile_commands.json", "compile_flags.txt", ".clangd"],
-                &["CMakeLists.txt", "Makefile", "meson.build"],
-            ),
-        }
-    }
-}
+use crate::lsp::ruby::SORBET_CONFIG;
 
 /// Returns true for source files that are not generated, even if they are in a directory named
 /// `dist` or `build`. Bundlers and compilers write scripts and declarations there, but no other
 /// sources.
 pub fn is_source_in_output(path: &Path) -> bool {
     match Language::from_path(path) {
-        Ok(Language::JavaScript) | Err(_) => false,
+        // Packages of components contain them as they were written.
+        Ok(Language::JavaScript | Language::Vue | Language::Svelte) | Err(_) => false,
         Ok(Language::TypeScript) => {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             ![".d.ts", ".d.mts", ".d.cts"]
                 .iter()
                 .any(|end| name.ends_with(end))
         }
-        Ok(
-            Language::Rust
-            | Language::Go
-            | Language::Python
-            | Language::Java
-            | Language::Kotlin
-            | Language::CSharp
-            | Language::C
-            | Language::Cpp,
-        ) => true,
+        Ok(_) => true,
     }
 }
 
@@ -199,7 +42,7 @@ pub struct GitWorktreeInfo {
 
 /// Unique daemon routing key combining nearest manifest root, canonical git worktree
 /// identity, and the session language (see [`Language::session_language`]).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkspaceKey {
     pub manifest_root: PathBuf,
     pub canonical_worktree_id: String,
@@ -217,6 +60,10 @@ pub fn resolve_workspace(file_path: &Path) -> Result<WorkspaceKey> {
         abs_file.parent().unwrap_or(abs_file.as_path())
     };
 
+    let language = match language {
+        Language::Lua if is_luau_project(start_dir) => Language::Luau,
+        other => other,
+    };
     let worktree = detect_git_worktree(start_dir);
     let manifest_root = find_nearest_manifest(start_dir, language)
         .or_else(|| worktree.as_ref().map(|w| w.worktree_root.clone()))
@@ -237,6 +84,66 @@ pub fn resolve_workspace(file_path: &Path) -> Result<WorkspaceKey> {
         canonical_worktree_id,
         language: language.session_language(),
     })
+}
+
+/// Returns true if the files with the extension of Lua around `dir` are in the dialect of Roblox, as
+/// many projects have them.
+fn is_luau_project(dir: &Path) -> bool {
+    let names = ["*.project.json", ".luaurc", "wally.toml", "sourcemap.json"];
+    let checkout = enclosing_checkout(dir);
+    dir.ancestors()
+        .take_while(|dir| checkout.is_none_or(|root| dir.starts_with(root)))
+        .take_while(|dir| !has_manifest(dir, ".luarc.json"))
+        .any(|dir| names.iter().any(|name| has_manifest(dir, name)))
+}
+
+/// Directories that only tools write to.
+const TOOL_DIRS: &[&str] = &[
+    ".dart_tool",
+    ".zig-cache",
+    "zig-cache",
+    "zig-out",
+    ".build",
+    ".metals",
+    ".bloop",
+    ".bsp",
+    ".scala-build",
+    ".bundle",
+    ".ruby-lsp",
+    ".expert",
+    ".elixir_ls",
+    "lua_modules",
+    ".luarocks",
+];
+
+/// Directories with downloaded packages or output, and the file next to them that tells.
+const MANAGED_DIRS: &[(&str, &str)] = &[
+    ("vendor", "composer.json"),
+    ("deps", "mix.exs"),
+    ("_build", "mix.exs"),
+    ("Packages", "wally.toml"),
+    ("ServerPackages", "wally.toml"),
+    ("DevPackages", "wally.toml"),
+];
+
+/// Returns true if only package managers, compilers or editors write to the directory `dir`.
+pub fn is_tool_dir(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let parent = dir.parent().unwrap_or(dir);
+    TOOL_DIRS.contains(&name)
+        || (name == "bundle" && parent.ends_with("vendor"))
+        || MANAGED_DIRS
+            .iter()
+            .any(|(managed, file)| *managed == name && parent.join(file).is_file())
+}
+
+/// Returns true if `path` is in such a directory below `root`, or is one.
+pub fn is_in_tool_dir(root: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|dir| *dir != root && dir.starts_with(root))
+        .any(is_tool_dir)
 }
 
 /// Returns the directory a server for `language` would be started in for files in `dir`,
@@ -300,11 +207,21 @@ pub fn find_nearest_manifest(start_dir: &Path, language: Language) -> Option<Pat
     Some(match language {
         Language::Java | Language::Kotlin => jvm_build_root(&project),
         Language::CSharp => csharp_projects_root(&project),
+        Language::Dart => dart_packages_root(&project),
+        Language::Elixir => mix_build_root(&project),
+        Language::Scala => scala_build_root(&project),
         _ => project,
     })
 }
 
 fn find_nearest_project(start_dir: &Path, language: Language) -> Option<PathBuf> {
+    if language == Language::Ruby {
+        // Sorbet checks all packages below its configuration together.
+        let mut dirs = std::iter::once(start_dir).chain(enclosing_dirs(start_dir));
+        if let Some(dir) = dirs.find(|dir| has_manifest(dir, SORBET_CONFIG)) {
+            return Some(dir.to_path_buf());
+        }
+    }
     let (primary, fallback) = language.manifests();
     let mut fallback_hit: Option<PathBuf> = None;
 
@@ -396,6 +313,75 @@ fn csharp_projects_root(project: &Path) -> PathBuf {
     common_dir(project, &projects)
 }
 
+/// Returns the directory of the workspace that the Dart package in `project` belongs to, or else the
+/// innermost one with all packages that it takes from a directory nearby.
+fn dart_packages_root(project: &Path) -> PathBuf {
+    const MAX_PACKAGES: usize = 64;
+    let checkout = enclosing_checkout(project);
+    let manifest_in = |dir: &Path| {
+        read_text_within(checkout.unwrap_or(dir), &dir.join("pubspec.yaml")).unwrap_or_default()
+    };
+    let has_key = |text: &str, key: &str| text.lines().any(|line| line.starts_with(key));
+    let is_workspace =
+        |dir: &Path| has_manifest(dir, "melos.yaml") || has_key(&manifest_in(dir), "workspace:");
+    let mut dirs = std::iter::once(project).chain(enclosing_dirs(project));
+    if let Some(root) = dirs.find(|dir| is_workspace(dir)) {
+        return root.to_path_buf();
+    }
+    let mut packages = vec![project.to_path_buf()];
+    let mut next = 0;
+    while let Some(dir) = packages.get(next).cloned() {
+        next += 1;
+        for line in manifest_in(&dir).lines() {
+            let Some(path) = line.trim_start().strip_prefix("path:") else {
+                continue;
+            };
+            let path = path.split(" #").next().unwrap_or_default().trim();
+            let path = dir.join(path.trim_matches(['"', '\'']).replace('\\', "/"));
+            let Some(package) = resolve_parent_dirs(&path) else {
+                continue;
+            };
+            let is_inside = checkout.is_none_or(|root| package.starts_with(root));
+            let is_new = !packages.contains(&package);
+            if is_inside
+                && is_new
+                && packages.len() < MAX_PACKAGES
+                && has_manifest(&package, "pubspec.yaml")
+            {
+                packages.push(package);
+            }
+        }
+    }
+    common_dir(project, &packages)
+}
+
+/// Returns the directory of the umbrella project that the Elixir application in `project` is a part
+/// of.
+fn mix_build_root(project: &Path) -> PathBuf {
+    let is_umbrella = |dir: &&Path| {
+        let within = enclosing_checkout(dir).unwrap_or(dir);
+        let manifest = read_text_within(within, &dir.join("mix.exs")).unwrap_or_default();
+        manifest.contains("apps_path:") && project.starts_with(dir.join("apps"))
+    };
+    let root = enclosing_dirs(project).find(is_umbrella);
+    root.unwrap_or(project).to_path_buf()
+}
+
+/// Returns the directory of the build that the Scala project in `project` belongs to.
+fn scala_build_root(project: &Path) -> PathBuf {
+    let is_build = |dir: &Path| dir.join("project/build.properties").is_file();
+    let has_sbt = |dir: &Path| has_manifest(dir, "build.sbt");
+    let mut dirs = std::iter::once(project).chain(enclosing_dirs(project));
+    if let Some(root) = dirs.find(|dir| is_build(dir)) {
+        return root.to_path_buf();
+    }
+    if has_sbt(project) {
+        let root = enclosing_dirs(project).filter(|dir| has_sbt(dir)).last();
+        return root.unwrap_or(project).to_path_buf();
+    }
+    jvm_build_root(project)
+}
+
 /// Returns the innermost directory with `project` and all `others`. This is only `project` if the
 /// directory would be one that holds everything that the user has.
 fn common_dir(project: &Path, others: &[PathBuf]) -> PathBuf {
@@ -440,15 +426,15 @@ pub fn watched_dir(project: &Path, language: Language) -> PathBuf {
 fn dir_of_used_files(project: &Path, language: Language) -> PathBuf {
     // The servers for TypeScript watch what they have read, and `cargo` reads everything again.
     if matches!(
-        language,
-        Language::TypeScript | Language::JavaScript | Language::Rust
+        language.session_language(),
+        Language::TypeScript | Language::Rust
     ) {
         return project.to_path_buf();
     }
     let checkout = enclosing_checkout(project);
     let (primary, fallback) = language.manifests();
     let manifests: Vec<String> = primary
-        .iter()
+        .into_iter()
         .chain(fallback)
         .filter_map(|name| find_manifest(project, name))
         .filter_map(|path| read_text_within(checkout.unwrap_or(project), &path).ok())
@@ -664,7 +650,28 @@ const PRIMARY_MANIFESTS: &[&str] = &[
     "compile_commands.json",
     "compile_flags.txt",
     "CMakeLists.txt",
+    "pubspec.yaml",
+    "composer.json",
+    "mix.exs",
+    "Package.swift",
+    "build.zig",
+    "build.sbt",
+    "Gemfile",
+    "*.gemspec",
+    SORBET_CONFIG,
+    ".luarc.json",
+    ".luarc.jsonc",
+    "*.project.json",
 ];
+
+/// Returns true if `name` is the one that `pattern` stands for. One that starts with `*` stands for
+/// every name that ends with the rest.
+pub(crate) fn has_name(name: &str, pattern: &str) -> bool {
+    match pattern.strip_prefix('*') {
+        Some(end) => name.ends_with(end),
+        None => name == pattern,
+    }
+}
 
 /// Returns true if `dir` contains a file with the `name`, see [`Language::manifests`].
 fn has_manifest(dir: &Path, name: &str) -> bool {
@@ -673,29 +680,37 @@ fn has_manifest(dir: &Path, name: &str) -> bool {
 
 /// Returns the file with the `name` in `dir`, see [`Language::manifests`].
 pub(crate) fn find_manifest(dir: &Path, name: &str) -> Option<PathBuf> {
-    let Some(end) = name.strip_prefix('*') else {
+    if !name.starts_with('*') {
         return Some(dir.join(name)).filter(|file| is_file_on_disk(file));
-    };
+    }
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     let mut names = entries.map(|entry| entry.file_name());
-    names.find_map(|name| {
-        let is_wanted = name.to_str().is_some_and(|name| name.ends_with(end));
-        Some(dir.join(name)).filter(|file| is_wanted && is_file_on_disk(file))
+    names.find_map(|found| {
+        let is_wanted = found.to_str().is_some_and(|found| has_name(found, name));
+        Some(dir.join(found)).filter(|file| is_wanted && is_file_on_disk(file))
     })
 }
 
 /// Returns true if `dir` contains the manifest of a project in any language.
 pub fn has_any_manifest(dir: &Path) -> bool {
-    let mut names = PRIMARY_MANIFESTS.iter().chain(&["package.json"]);
-    names.any(|name| has_manifest(dir, name))
+    let names = primary_manifests().into_iter().chain(["package.json"]);
+    names.into_iter().any(|name| has_manifest(dir, name))
+}
+
+/// Returns the names of the manifests of all languages, including those that the user has added.
+fn primary_manifests() -> Vec<&'static str> {
+    let custom = custom_languages().into_iter();
+    let custom = custom.flat_map(|language| language.manifests().0);
+    PRIMARY_MANIFESTS.iter().copied().chain(custom).collect()
 }
 
 fn find_nearest_any_manifest(start_dir: &Path) -> Option<PathBuf> {
     let mut fallback_hit: Option<PathBuf> = None;
+    let names = primary_manifests();
 
     for ancestor in start_dir.ancestors() {
         let has_file = |name: &str| has_manifest(ancestor, name);
-        if PRIMARY_MANIFESTS.iter().copied().any(has_file) {
+        if names.iter().copied().any(has_file) {
             return Some(ancestor.to_path_buf());
         }
         if fallback_hit.is_none() && has_file("package.json") {
@@ -1262,6 +1277,181 @@ pub(crate) mod tests {
         fs::write(root.join("src/Shop.sln"), "").unwrap();
         let found = find_nearest_manifest(&root.join("src/App"), Language::CSharp);
         assert_eq!(found, Some(root.join("src")));
+    }
+
+    /// Creates the `files`, and returns the directory that the server for `file` is started in, as it
+    /// is spelled from the top.
+    fn root_for(files: &[(&str, &str)], file: &str) -> (Language, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir(top.join(".git")).unwrap();
+        fs::write(top.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        for (name, text) in files {
+            let path = top.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let key = resolve_workspace(&top.join(file)).unwrap();
+        let root = key.manifest_root.strip_prefix(&top).unwrap();
+        (key.language, root.to_string_lossy().replace('\\', "/"))
+    }
+
+    #[test]
+    fn projects_with_sorbet_begin_where_it_is_set_up() {
+        let files = [("sorbet/config", "."), ("gems/a/Gemfile", "")];
+        let root = |file| root_for(&files, file).1;
+        assert_eq!(root("lib/shop/cart.rb"), "");
+        assert_eq!(root("gems/a/lib/a.rb"), "");
+        assert_eq!(root_for(&files[1..], "gems/a/lib/a.rb").1, "gems/a");
+
+        // Without a repository, nothing else tells where the project begins.
+        let tmp = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(tmp.path()).unwrap();
+        for dir in ["sorbet", "lib/shop"] {
+            fs::create_dir_all(top.join(dir)).unwrap();
+        }
+        fs::write(top.join("sorbet/config"), ".").unwrap();
+        let key = resolve_workspace(&top.join("lib/shop/cart.rb")).unwrap();
+        assert_eq!(key.manifest_root, top);
+        assert_eq!(resolve_workspace_root(&top.join("lib")).unwrap(), top);
+    }
+
+    #[test]
+    fn packages_of_dart_that_need_each_other_belong_together() {
+        let nested = [
+            (
+                "app/pubspec.yaml",
+                "name: app\ndependencies:\n  core:\n    path: ../libs/core # own\n",
+            ),
+            (
+                "libs/core/pubspec.yaml",
+                "name: core\ndependencies:\n  base:\n    path: '../base'\n",
+            ),
+            ("libs/base/pubspec.yaml", "name: base\n"),
+            ("other/pubspec.yaml", "name: other\n"),
+            ("app/lib/a.dart", ""),
+            ("libs/base/lib/b.dart", ""),
+            ("other/lib/c.dart", ""),
+        ];
+        let root = |file| root_for(&nested, file).1;
+        assert_eq!(root("app/lib/a.dart"), "");
+        assert_eq!(root("libs/base/lib/b.dart"), "libs/base");
+        assert_eq!(root("other/lib/c.dart"), "other");
+
+        let workspace = [
+            ("all/pubspec.yaml", "name: all\nworkspace:\n  - a\n"),
+            ("all/a/pubspec.yaml", "name: a\nresolution: workspace\n"),
+            ("all/a/lib/a.dart", ""),
+        ];
+        assert_eq!(root_for(&workspace, "all/a/lib/a.dart").1, "all");
+        let melos = [
+            ("melos.yaml", "name: all\n"),
+            ("packages/a/pubspec.yaml", "name: a\n"),
+            ("packages/a/lib/a.dart", ""),
+        ];
+        assert_eq!(root_for(&melos, "packages/a/lib/a.dart").1, "");
+    }
+
+    #[test]
+    fn parts_of_builds_of_elixir_and_scala_belong_together() {
+        let umbrella = [
+            (
+                "shop/mix.exs",
+                "def project, do: [apps_path: \"apps\", version: \"1\"]\n",
+            ),
+            ("shop/apps/web/mix.exs", "def project, do: [app: :web]\n"),
+            ("shop/apps/web/lib/web.ex", ""),
+            ("shop/deps/plug/mix.exs", "def project, do: [app: :plug]\n"),
+            ("shop/deps/plug/lib/plug.ex", ""),
+        ];
+        let root = |file| root_for(&umbrella, file);
+        assert_eq!(
+            root("shop/apps/web/lib/web.ex"),
+            (Language::Elixir, "shop".to_string())
+        );
+        assert_eq!(root("shop/deps/plug/lib/plug.ex").1, "shop/deps/plug");
+
+        let build = [
+            ("a/build.sbt", ""),
+            ("a/project/build.properties", "sbt.version=2.1.4\n"),
+            ("a/core/build.sbt", ""),
+            ("a/core/src/main/scala/A.scala", ""),
+            ("b/build.sbt", ""),
+            ("b/core/build.sbt", ""),
+            ("b/core/src/main/scala/A.scala", ""),
+            ("c/build.mill", ""),
+            ("c/src/A.scala", ""),
+        ];
+        for top in ["a", "b"] {
+            let found = root_for(&build, &format!("{top}/core/src/main/scala/A.scala"));
+            assert_eq!(found, (Language::Scala, top.to_string()));
+        }
+        assert_eq!(root_for(&build, "c/src/A.scala").1, "c");
+    }
+
+    #[test]
+    fn files_of_lua_are_luau_in_projects_for_roblox() {
+        let files = [
+            ("game/default.project.json", "{}"),
+            ("game/src/shop.lua", ""),
+            ("game/tools/.luarc.json", "{}"),
+            ("game/tools/a.lua", ""),
+            ("mod/a.lua", ""),
+            ("mod/b.luau", ""),
+        ];
+        let language = |file| root_for(&files, file).0;
+        assert_eq!(language("game/src/shop.lua"), Language::Luau);
+        // Nearer to the file, something says what it is.
+        assert_eq!(language("game/tools/a.lua"), Language::Lua);
+        assert_eq!(language("mod/a.lua"), Language::Lua);
+        assert_eq!(language("mod/b.luau"), Language::Luau);
+    }
+
+    #[test]
+    fn directories_that_only_tools_write_to_are_recognized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for manifest in ["php/composer.json", "ex/mix.exs", "rblx/wally.toml"] {
+            let path = root.join(manifest);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        for (dir, expected) in [
+            ("a/.dart_tool", true),
+            ("a/zig-out", true),
+            ("php/vendor", true),
+            ("ex/deps", true),
+            ("ex/_build", true),
+            ("rblx/Packages", true),
+            ("a/vendor/bundle", true),
+            // Without the manifest, they can be anything.
+            ("a/vendor", false),
+            ("a/deps", false),
+            ("a/Packages", false),
+            ("a/bundle", false),
+            ("php/src", false),
+        ] {
+            assert_eq!(is_tool_dir(&root.join(dir)), expected, "{dir}");
+        }
+        assert!(is_in_tool_dir(root, &root.join("php/vendor/a/b.php")));
+        assert!(!is_in_tool_dir(root, &root.join("php/src/a.php")));
+        // The workspace itself may have such a name.
+        let build = root.join("ex/_build");
+        assert!(!is_in_tool_dir(&build, &build.join("lib/a.ex")));
+    }
+
+    #[test]
+    fn manifests_can_have_any_start() {
+        assert!(has_name("shop.gemspec", "*.gemspec") && has_name(".gemspec", "*.gemspec"));
+        assert!(has_name("Gemfile", "Gemfile") && !has_name("Gemfile.lock", "Gemfile"));
+        assert!(!has_name("gemspec", "*.gemspec") && !has_name("a.gemspec.bak", "*.gemspec"));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(find_manifest(dir, "*.cabal").is_none());
+        fs::create_dir(dir.join("dir.cabal")).unwrap();
+        assert!(find_manifest(dir, "*.cabal").is_none());
+        fs::write(dir.join("shop.cabal"), "").unwrap();
+        assert_eq!(find_manifest(dir, "*.cabal"), Some(dir.join("shop.cabal")));
     }
 
     #[test]

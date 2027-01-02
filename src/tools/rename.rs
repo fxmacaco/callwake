@@ -16,7 +16,10 @@ use crate::daemon::root::Language;
 use crate::error::Result;
 use crate::lsp::diagnostics::DiagnosticItem;
 use crate::lsp::encoding::Position;
+use crate::lsp::fuzzy::defined_names;
 use crate::lsp::masking::mask_non_code;
+use crate::lsp::sorbet::unchecked_uses;
+use crate::lsp::symbols::is_name_in;
 use crate::lsp::verdict::CheckStatus;
 use crate::tools::check::describe_files;
 use crate::tools::dependents::project_dir;
@@ -63,6 +66,10 @@ pub struct RenameSummary {
     pub new_errors: Vec<DiagnosticItem>,
     /// Places in comments and strings that still have the old name, as `path:line`.
     pub mentions: Vec<String>,
+    /// Places in code that the server does not check, so that it is unknown whether they mean the
+    /// same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// Files that somebody else has changed in the meantime, so that they were not restored.
     pub not_restored: Vec<String>,
     /// How far the check after the change can be relied on. `None` if there was no change.
@@ -84,7 +91,8 @@ pub async fn execute_rename(
     dry_run: bool,
 ) -> Result<RenameSummary> {
     let (file, workspace_root) = confine_symbol_query(file, symbol)?;
-    check_name(new_name)?;
+    let language = Language::from_path(&file)?;
+    check_name(new_name, language)?;
     let response = backend
         .request(
             "lsp/rename",
@@ -100,8 +108,8 @@ pub async fn execute_rename(
         .await?;
     if is_indexing(&response) {
         return Err(refused(
-            "the language server is still loading the project and may not know all places yet; \
-             retry in a moment",
+            "the language server does not know the whole project yet, so that places may be missing; \
+             retry in a moment, and look at the build files if that does not help",
         ));
     }
     let (symbol, _) = resolved_symbol(&response, symbol)?;
@@ -112,6 +120,17 @@ pub async fn execute_rename(
 
     let cwd = std::env::current_dir().ok();
     let display = |path: &Path| format_path_display(path, cwd.as_deref());
+    if language.may_define_twice() {
+        let taken = plan.files.iter().find_map(|file| {
+            let old = String::from_utf8_lossy(&file.old);
+            let defined = defined_names(&old, language);
+            let (_, line) = defined.into_iter().find(|(name, _)| name == new_name)?;
+            Some(format!("{}:{}", display(&file.path), line + 1))
+        });
+        if let Some(place) = taken {
+            return Err(refused(format!("{place} already defines '{new_name}'")));
+        }
+    }
     let mut summary = RenameSummary {
         files: plan
             .files
@@ -132,6 +151,7 @@ pub async fn execute_rename(
         outcome: RenameOutcome::Planned,
         new_errors: Vec::new(),
         mentions: Vec::new(),
+        unchecked: Vec::new(),
         not_restored: Vec::new(),
         status: None,
         reason: None,
@@ -159,24 +179,42 @@ pub async fn execute_rename(
     }
     if summary.outcome != RenameOutcome::Undone {
         let project = project_dir(&file, &workspace_root);
-        let search = move || mentions(&project, &workspace_root, &symbol);
-        let found = spawn_blocking(search).await.map_err(std::io::Error::from)?;
+        let search = move || {
+            let unchecked = match Language::from_path(&file) {
+                Ok(Language::Ruby) => unchecked_uses(&file, &workspace_root, &symbol),
+                _ => Vec::new(),
+            };
+            (mentions(&project, &workspace_root, &symbol), unchecked)
+        };
+        let (found, unchecked) = spawn_blocking(search).await.map_err(std::io::Error::from)?;
         let found = found.iter();
         summary.mentions = found
             .map(|(path, line)| format!("{}:{line}", display(path)))
             .collect();
+        let unchecked = unchecked.iter();
+        let mut unchecked: Vec<String> = unchecked
+            .map(|(path, line)| format!("{}:{line}", display(path)))
+            .collect();
+        if dry_run {
+            let changed = |place: &String| {
+                summary.files.iter().any(|file| {
+                    let mut lines = file.lines.iter();
+                    lines.any(|line| *place == format!("{}:{line}", file.path))
+                })
+            };
+            unchecked.retain(|place| !changed(place));
+        }
+        summary.unchecked = unchecked;
     }
     Ok(summary)
 }
 
 /// Makes sure that `name` is a single word. Whether it is allowed depends on the language, which its
 /// server knows best.
-fn check_name(name: &str) -> Result<()> {
-    let mut chars = name.chars();
-    let starts_well = chars
-        .next()
-        .is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '$'));
-    if starts_well && chars.all(is_word_char) {
+fn check_name(name: &str, language: Language) -> Result<()> {
+    let starts_well = name.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'));
+    // Only destructors have a `~`, which belongs to the name of their class.
+    if starts_well && is_name_in(name, language) && !name.contains('~') {
         Ok(())
     } else {
         Err(refused(format!("'{name}' is not a name")))
@@ -408,6 +446,12 @@ pub fn format_rename_text(summary: &RenameSummary) -> String {
         let listed = describe_list(&summary.mentions);
         lines.push(format!("Still in comments or strings: {listed}"));
     }
+    if !summary.unchecked.is_empty() {
+        let listed = describe_list(&summary.unchecked);
+        lines.push(format!(
+            "Still in code that Sorbet does not check: {listed}"
+        ));
+    }
     let reason = summary.reason.as_deref();
     lines.push(describe_check(
         "renamed",
@@ -620,10 +664,12 @@ mod tests {
     #[test]
     fn names_are_single_words() {
         for name in ["cost", "_a1", "$x", "größe"] {
-            assert!(check_name(name).is_ok(), "{name}");
+            assert!(check_name(name, Language::JavaScript).is_ok(), "{name}");
         }
-        for name in ["", "1a", "a b", "a-b", "a.b", "a;"] {
-            assert!(check_name(name).is_err(), "{name}");
+        for name in ["", "1a", "a b", "a-b", "a~b", "a.b", "a;"] {
+            assert!(check_name(name, Language::JavaScript).is_err(), "{name}");
         }
+        assert!(check_name("add-tax", Language::Bash).is_ok());
+        assert!(check_name("-tax", Language::Bash).is_err());
     }
 }

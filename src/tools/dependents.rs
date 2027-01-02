@@ -5,6 +5,7 @@
 //! as a dependent: to check it as well only takes time, while leaving it out would hide an error.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
@@ -14,7 +15,9 @@ use crate::daemon::files::read_text_within;
 use crate::daemon::root::{cargo_workspace_root, enclosing_checkout, has_any_manifest, Language};
 use crate::lsp::fuzzy::defined_names;
 use crate::lsp::masking::mask_non_code;
+use crate::lsp::zig::imports as zig_imports;
 use crate::tools::changes::{changes_since, ChangedFile, FileState};
+use crate::tools::links::{dart_imports, name_group, scan_names, used_components};
 use crate::tools::sources::read_source_files;
 
 /// Longest text in quotes that can be the name of a module.
@@ -68,11 +71,13 @@ impl History {
 
 /// Tells whether files in the language of `file` use others without naming them.
 fn finds_by_name(file: &Path) -> bool {
-    let language = Language::from_path(file);
-    matches!(
-        language,
-        Ok(Language::Java | Language::Kotlin | Language::CSharp)
-    )
+    Language::from_path(file).is_ok_and(|language| {
+        let has_packages = matches!(
+            language,
+            Language::Java | Language::Kotlin | Language::CSharp
+        );
+        has_packages || name_group(language).is_some()
+    })
 }
 
 /// Returns the files that directly or indirectly depend on any of the `changed` ones, which may be
@@ -81,6 +86,30 @@ pub fn find_dependents(
     workspace_root: &Path,
     changed: &[PathBuf],
     history: &History,
+) -> Dependents {
+    find(workspace_root, changed, history, |_| ())
+}
+
+/// Like [`find_dependents`], but for what happens when the programs run. Who includes a header of C
+/// or C++ runs what the file behind it does, although the compiler never sees the two together.
+pub(crate) fn find_users_at_run(
+    workspace_root: &Path,
+    changed: &[PathBuf],
+    history: &History,
+) -> Dependents {
+    find(
+        workspace_root,
+        changed,
+        history,
+        Graph::link_implementations,
+    )
+}
+
+fn find(
+    workspace_root: &Path,
+    changed: &[PathBuf],
+    history: &History,
+    complete: impl Fn(&mut Graph),
 ) -> Dependents {
     let mut projects: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for file in changed {
@@ -92,7 +121,8 @@ pub fn find_dependents(
         let known = history.projects.get(&project).map(Vec::as_slice);
         let past = known.or((!history.expects_the_worst).then_some(&[]));
         let past = Some(Past(past));
-        let (graph, _) = Graph::read(&project, workspace_root, &changed, past, |_, _| ());
+        let (mut graph, _) = Graph::read(&project, workspace_root, &changed, past, |_, _| ());
+        complete(&mut graph);
         let part = graph.dependents_of(&changed);
         found.files.extend(part.files);
         found.truncated |= part.truncated;
@@ -167,10 +197,7 @@ pub(crate) fn broken_script_imports(
     to: &Path,
     importers: &[PathBuf],
 ) -> Vec<(PathBuf, String)> {
-    let is_script = |path: &Path| {
-        let language = Language::from_path(path);
-        matches!(language, Ok(Language::TypeScript | Language::JavaScript))
-    };
+    let is_script = |path: &Path| Language::from_path(path).is_ok_and(Language::is_script);
     if !is_script(from) {
         return Vec::new();
     }
@@ -243,19 +270,20 @@ pub fn project_dir(file: &Path, workspace_root: &Path) -> PathBuf {
 }
 
 /// What was changed in a project since the last commit, or `None` if nobody knows.
-struct Past<'a>(Option<&'a [ChangedFile]>);
+pub(super) struct Past<'a>(pub(super) Option<&'a [ChangedFile]>);
 
 /// What one file says about others.
 #[derive(Debug, Default)]
-struct Scan {
+pub(super) struct Scan {
     /// Names as they are written in the file, in the notation of its language.
-    imports: Vec<String>,
+    pub(super) imports: Vec<String>,
     /// Java: the package of the file.
     package: String,
-    /// Java: names that may be classes, which do not have to be imported in the same package.
-    mentions: HashSet<String>,
-    /// Java, Kotlin and C#: what others can mention, besides a class with the name of the file.
-    defines: Vec<String>,
+    /// Java: names that may be classes, which do not have to be imported in the same package. Vue
+    /// and Svelte: components. Languages without imports: all names.
+    pub(super) mentions: HashSet<String>,
+    /// What others can mention, besides a class of Java with the name of the file.
+    pub(super) defines: Vec<String>,
     /// C#: the imports count for all files of the project.
     is_global: bool,
     /// TypeScript: everything in the file can be used anywhere without an import.
@@ -300,6 +328,22 @@ impl Scan {
                 scan.defines = names.into_iter().map(|(name, _)| name).collect();
             }
             Language::C | Language::Cpp => scan.imports = c_includes(text),
+            Language::Vue | Language::Svelte => {
+                scan.imports = script_imports(text);
+                scan.mentions = used_components(text);
+            }
+            Language::Dart => scan.imports = dart_imports(text),
+            Language::Zig => scan.imports = zig_imports(text),
+            Language::Php
+            | Language::Lua
+            | Language::Luau
+            | Language::Elixir
+            | Language::Swift
+            | Language::Scala
+            | Language::Ruby
+            | Language::PowerShell
+            | Language::Bash
+            | Language::Custom(_) => scan_names(&mut scan, text, language),
         }
         scan
     }
@@ -449,6 +493,12 @@ pub(crate) fn rust_paths(text: &str) -> Vec<Vec<String>> {
 
 /// Returns the names of modules in `import`, `export ... from`, `require` and the like.
 fn script_imports(text: &str) -> Vec<String> {
+    let found = script_import_places(text).into_iter();
+    found.map(|place| text[place].to_string()).collect()
+}
+
+/// Returns where the names of modules are in `text`.
+pub(super) fn script_import_places(text: &str) -> Vec<Range<usize>> {
     /// Functions whose first argument is a module.
     const CALLS: &[&str] = &[
         "import",
@@ -492,7 +542,7 @@ fn script_imports(text: &str) -> Vec<String> {
             })
             || before.ends_with("<reference path=");
         if is_module && length > 0 && length <= MAX_SPECIFIER_BYTES {
-            found.push(text[start..end].to_string());
+            found.push(start..end);
         }
     }
     found
@@ -560,7 +610,7 @@ fn python_imports(text: &str) -> Vec<String> {
     found
 }
 
-fn go_imports(text: &str) -> Vec<String> {
+pub(crate) fn go_imports(text: &str) -> Vec<String> {
     let quoted = |line: &str| Some(line.split('"').nth(1)?.to_string());
     let mut found = Vec::new();
     let mut in_block = false;
@@ -590,7 +640,7 @@ pub(crate) fn c_includes(text: &str) -> Vec<String> {
 /// Names of files by which they are imported, without the extension: `src/price` for
 /// `src/price.ts`, and `src` for `src/index.ts`.
 #[derive(Default)]
-struct Names {
+pub(super) struct Names {
     /// By the whole path within the project.
     by_path: HashMap<String, Vec<usize>>,
     /// By the last part of it.
@@ -598,20 +648,20 @@ struct Names {
 }
 
 impl Names {
-    fn add(&mut self, path: &str, node: usize) {
+    pub(super) fn add(&mut self, path: &str, node: usize) {
         self.by_path.entry(path.to_string()).or_default().push(node);
         let end = path.rsplit('/').next().unwrap_or(path);
         let entries = self.by_end.entry(end.to_string()).or_default();
         entries.push((path.to_string(), node));
     }
 
-    fn at(&self, path: &str) -> &[usize] {
+    pub(super) fn at(&self, path: &str) -> &[usize] {
         self.by_path.get(path).map_or(&[], Vec::as_slice)
     }
 
     /// Returns the files whose path ends with as much of `path` as that of any other, and at least
     /// with `min_parts` of it.
-    fn ending_with(&self, path: &str, min_parts: usize) -> Vec<usize> {
+    pub(super) fn ending_with(&self, path: &str, min_parts: usize) -> Vec<usize> {
         let end = path.rsplit('/').next().unwrap_or(path);
         let common = |candidate: &str| {
             let pairs = candidate.rsplit('/').zip(path.rsplit('/'));
@@ -630,11 +680,11 @@ impl Names {
 
 /// Which files use which others. Besides files, there are nodes for things that consist of several,
 /// such as packages.
-struct Graph {
-    root: PathBuf,
+pub(super) struct Graph {
+    pub(super) root: PathBuf,
     /// The nodes from here on are no files.
-    files: Vec<PathBuf>,
-    ids: HashMap<PathBuf, usize>,
+    pub(super) files: Vec<PathBuf>,
+    pub(super) ids: HashMap<PathBuf, usize>,
     /// The nodes that use a node.
     used_by: Vec<Vec<usize>>,
     truncated: bool,
@@ -683,8 +733,12 @@ impl Graph {
         graph.link_java(&scans);
         graph.link_csharp(&scans);
         graph.link_c(&scans);
+        graph.link_dart(&scans);
+        graph.link_zig(&scans);
+        graph.link_by_names(&scans);
         if let Some(past) = past {
             graph.link_past(&scans, changed, &past);
+            graph.link_past_names(&scans, changed, &past);
         }
         (graph, looks)
     }
@@ -824,9 +878,25 @@ impl Graph {
         }
     }
 
-    fn link(&mut self, user: usize, used: usize) {
+    pub(super) fn link(&mut self, user: usize, used: usize) {
         if user != used {
             self.used_by[used].push(user);
+        }
+    }
+
+    /// Links each header of C and C++ to the file of the same name that includes it.
+    fn link_implementations(&mut self) {
+        let mut links = Vec::new();
+        for (header, path) in self.files_in(&[Language::C, Language::Cpp]) {
+            let users = self.used_by[header].iter().copied();
+            let is_behind = |user: &usize| {
+                let user = self.files.get(*user);
+                user.is_some_and(|user| user.file_stem() == path.file_stem())
+            };
+            links.extend(users.filter(is_behind).map(|user| (header, user)));
+        }
+        for (header, implementation) in links {
+            self.link(header, implementation);
         }
     }
 
@@ -836,7 +906,7 @@ impl Graph {
     }
 
     /// Returns the files of any of the `languages`.
-    fn files_in(&self, languages: &[Language]) -> Vec<(usize, PathBuf)> {
+    pub(super) fn files_in(&self, languages: &[Language]) -> Vec<(usize, PathBuf)> {
         let is_one =
             |file: &PathBuf| Language::from_path(file).is_ok_and(|l| languages.contains(&l));
         let files = self.files.iter().enumerate();
@@ -847,14 +917,14 @@ impl Graph {
     }
 
     /// Returns the path within the project, with forward slashes.
-    fn relative(&self, path: &Path) -> String {
+    pub(super) fn relative(&self, path: &Path) -> String {
         let path = path.strip_prefix(&self.root).unwrap_or(path);
         path.to_string_lossy().replace('\\', "/")
     }
 
     /// Looks for the closest directory around `file` for which `read` returns something. `known`
     /// contains the answers for directories.
-    fn closest<T: Clone>(
+    pub(super) fn closest<T: Clone>(
         &self,
         file: &Path,
         known: &mut HashMap<PathBuf, Option<T>>,
@@ -871,8 +941,15 @@ impl Graph {
     }
 
     fn link_scripts(&mut self, scans: &[Scan]) {
-        let files = self.files_in(&[Language::TypeScript, Language::JavaScript]);
+        let files = self.files_in(&[
+            Language::TypeScript,
+            Language::JavaScript,
+            Language::Vue,
+            Language::Svelte,
+        ]);
         let mut names = Names::default();
+        // By the name that markup uses them with.
+        let mut components: HashMap<String, Vec<usize>> = HashMap::new();
         let mut manifests = HashMap::new();
         let mut packages: HashMap<String, usize> = HashMap::new();
         let ambient = self.add_node();
@@ -881,6 +958,11 @@ impl Graph {
             names.add(&name, *id);
             if let Some(dir) = name.strip_suffix("/index") {
                 names.add(dir, *id);
+            }
+            let is_component = [".vue", ".svelte"].iter().any(|end| name.ends_with(end));
+            if let Some(stem) = file.file_stem().filter(|_| is_component) {
+                let stem = stem.to_string_lossy().into_owned();
+                components.entry(stem).or_default().push(*id);
             }
             // Anything in a package can be part of what it exports.
             let package = self.closest(file, &mut manifests, |dir| {
@@ -903,9 +985,30 @@ impl Graph {
         }
         for (id, file) in &files {
             let dir = self.relative(file.parent().unwrap_or(file));
+            // These may be available everywhere without an import.
+            for used in scans[*id]
+                .mentions
+                .iter()
+                .filter_map(|name| components.get(name))
+            {
+                for used in used {
+                    self.link(*id, *used);
+                }
+            }
             for import in &scans[*id].imports {
                 let import = import.split(['?', '#']).next().unwrap_or_default();
-                let used = if import.starts_with('.') {
+                let used = if import == "./$types" {
+                    // SvelteKit makes these from what loads the data of a page.
+                    let loads_data = |(_, other): &&(usize, PathBuf)| {
+                        let name = other.file_name().unwrap_or_default().to_string_lossy();
+                        let is_around = other.parent().is_some_and(|dir| file.starts_with(dir));
+                        is_around
+                            && (name.starts_with("+layout.")
+                                || (name.starts_with("+page.") && other.parent() == file.parent()))
+                            && !name.ends_with(".svelte")
+                    };
+                    files.iter().filter(loads_data).map(|(id, _)| *id).collect()
+                } else if import.starts_with('.') {
                     let path = normalize(&format!("{dir}/{import}"));
                     // `./price.service` has no extension.
                     let mut used = names.at(&path).to_vec();
@@ -1163,6 +1266,9 @@ impl Graph {
             let Ok(language) = Language::from_path(&old.path) else {
                 continue;
             };
+            if name_group(language).is_some() {
+                continue;
+            }
             let gone = Scan::of(language, &old.removed);
             if gone.defines.is_empty() {
                 continue;
@@ -1234,7 +1340,7 @@ fn global_imports(scans: &[Scan]) -> Vec<String> {
 }
 
 /// Returns `path` without the extension of a script, which imports may or may not contain.
-fn module_name(path: &str) -> String {
+pub(super) fn module_name(path: &str) -> String {
     const EXTENSIONS: &[&str] = &[
         ".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
     ];
@@ -1250,7 +1356,7 @@ fn package_in(import: &str, packages: &HashMap<String, usize>) -> Option<usize> 
 }
 
 /// Resolves `.` and `..` in a path with forward slashes.
-fn normalize(path: &str) -> String {
+pub(super) fn normalize(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {
@@ -1554,6 +1660,27 @@ mod tests {
     }
 
     #[test]
+    fn files_of_added_languages_are_found_by_the_words_in_others() {
+        let table = "[languages.twig]\nextensions = ['twig']\ncommand = 'twigd'";
+        crate::daemon::languages::add_text_for_tests(table);
+        let files = [
+            ("shop.twig", "import shop/core/money\n"),
+            ("shop/core/money.twig", "fn tax() {}\nfn rate() {}\n"),
+            ("shop/core/cart.twig", "import shop/core/money\n"),
+            ("shop/core/other.twig", "a / b\n"),
+            // By a name from that file, and by that of the file.
+            ("calls.twig", "x = 2/tax()\n"),
+            ("module.twig", "Money = 1\nmoney.total\n"),
+        ];
+        assert_eq!(
+            dependents(&files, "shop/core/money.twig"),
+            "calls.twig module.twig shop/core/cart.twig shop.twig"
+        );
+        // Their paths begin with its name, but they are about other files.
+        assert_eq!(dependents(&files, "shop.twig"), "");
+    }
+
+    #[test]
     fn java_classes_and_headers_are_found_by_their_names() {
         let files = [
             ("src/a/Price.java", "package a;\npublic class Price {}"),
@@ -1659,6 +1786,49 @@ mod tests {
     }
 
     #[test]
+    fn modules_of_swift_have_to_be_imported() {
+        let manifest = ("Package.swift", "let package = Package(name: \"Shop\")\n");
+        let cart = ("Sources/Shop/Cart.swift", "struct Cart {}\nfunc sum() {}\n");
+        let files = [
+            manifest,
+            cart,
+            ("Sources/Shop/Order.swift", "let order = Cart()\n"),
+            (
+                "Sources/App/main.swift",
+                "import Shop\nvar sum = 0\nlet cart = Cart()\n",
+            ),
+            ("Sources/App/Other.swift", "let twice = sum * 2\n"),
+            (
+                "Sources/Tools/Cart.swift",
+                "struct Tool { var cart: Cart }\n",
+            ),
+            (
+                "Tests/ShopTests/CartTests.swift",
+                "import Shop\nlet sum = Cart()\nsum.run()\n",
+            ),
+        ];
+        let found =
+            "Sources/App/main.swift Sources/Shop/Order.swift Tests/ShopTests/CartTests.swift \
+                     Sources/App/Other.swift";
+        assert_eq!(dependents(&files, cart.0), found);
+        assert_eq!(dependents(&files, files[3].0), files[4].0);
+        // Who passes on what, and which directory is which module, is not known for certain.
+        for unusual in [
+            (
+                "Package.swift",
+                "let package = Package(targets: [.target(name: \"A\", path: \"b\")])\n",
+            ),
+            ("Sources/Shop/All.swift", "@_exported import Tools\n"),
+        ] {
+            let mut files = files.to_vec();
+            files.retain(|file| file.0 != unusual.0);
+            files.push(unusual);
+            let found = dependents(&files, cart.0);
+            assert!(found.contains("Sources/Tools/Cart.swift"), "{found}");
+        }
+    }
+
+    #[test]
     fn names_that_are_gone_are_followed() {
         use FileState::{Added, Deleted, Modified};
         let old = "package a\nfun total() = 1\n";
@@ -1715,6 +1885,26 @@ mod tests {
         )];
         assert_eq!(dependents_since(Some(&past), &files, past[0].0), files[0].0);
         assert_eq!(dependents(&files, files[1].0), files[0].0);
+
+        let files = [
+            ("lib/shop.ex", "defmodule Shop do\n  Shop.Cart.new()\nend\n"),
+            (
+                "lib/shop/cart.ex",
+                "defmodule Shop.Cart do\n  alias Shop.{Price, Rate}\n  Price.x()\nend\n",
+            ),
+            ("lib/shop/cost.ex", "defmodule Shop.Cost do\nend\n"),
+            ("lib/shop/rate.ex", "defmodule Shop.Rate do\nend\n"),
+            (
+                "test/rate_test.exs",
+                "defmodule Shop.RateTest do\n  Shop.Rate.y()\nend\n",
+            ),
+        ];
+        let past = [(files[2].0, Modified, "defmodule Shop.Price do\n")];
+        let users = "lib/shop/cart.ex lib/shop.ex";
+        assert_eq!(dependents_since(Some(&past), &files, files[2].0), users);
+        assert_eq!(dependents(&files, files[2].0), "");
+        let users = "lib/shop/cart.ex test/rate_test.exs lib/shop.ex";
+        assert_eq!(dependents(&files, files[3].0), users);
     }
 
     #[test]

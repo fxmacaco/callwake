@@ -3,8 +3,12 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::daemon::files::read_source_text;
+use crate::daemon::languages::Language;
 use crate::error::Result;
 use crate::lsp::encoding::Position;
+use crate::lsp::fuzzy::defined_names;
+use crate::lsp::symbols::bare_name;
 use crate::lsp::uri::uri_to_path;
 use crate::tools::{
     confine_symbol_query, finish_report, format_uri_display, is_indexing, resolved_symbol,
@@ -81,11 +85,17 @@ pub async fn execute_context(
     let (symbol, origin_position) = resolved_symbol(&resp, symbol)?;
 
     let hover = extract_hover_text(resp.get("hover").unwrap_or(&Value::Null));
-    let (definitions, omitted_definitions) = extract_definitions(
+    let (mut definitions, omitted_definitions) = extract_definitions(
         resp.get("definition").unwrap_or(&Value::Null),
         &workspace_root,
         cwd.as_deref(),
     );
+    // Some servers have nothing to say about a definition itself.
+    if definitions.is_empty() && is_defined_there(&abs, &symbol, origin_position) {
+        let range = json!({ "start": origin_position, "end": origin_position });
+        let own = json!({ "uri": origin_uri, "range": range });
+        (definitions, _) = extract_definitions(&own, &workspace_root, cwd.as_deref());
+    }
 
     Ok(ContextSummary {
         symbol,
@@ -96,6 +106,18 @@ pub async fn execute_context(
         omitted_definitions,
         indexing: is_indexing(&resp),
     })
+}
+
+/// Returns true if `file` seems to define `symbol` in the line of `at`.
+fn is_defined_there(file: &Path, symbol: &str, at: Position) -> bool {
+    let (Ok(language), Ok(text)) = (Language::from_path(file), read_source_text(file)) else {
+        return false;
+    };
+    let name = bare_name(symbol, false, language);
+    let defined = defined_names(&text, language);
+    defined
+        .iter()
+        .any(|(defined, line)| *line == at.line && defined == name)
 }
 
 /// Extracts clean text from any LSP 3.17 `Hover` response shape.

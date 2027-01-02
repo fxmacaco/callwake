@@ -22,7 +22,7 @@ use crate::daemon::root::{
     enclosing_checkout, has_any_manifest, leads_off_disk, resolve_workspace_root,
 };
 use crate::error::Result;
-use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticSeverity, DiagnosticsSummary};
+use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsSummary};
 use crate::lsp::uri::uri_to_path;
 use crate::lsp::verdict::{CheckStatus, Verdict};
 use crate::stats::{default_stats_path, now_unix_ms, record_for_client};
@@ -523,7 +523,7 @@ async fn check_changes(pending: &BTreeSet<PathBuf>, roots: &[PathBuf], until: In
     let files = &found.files;
     found
         .errors
-        .retain(|item| item.severity == DiagnosticSeverity::Error && is_one_of(&item.uri, files));
+        .retain(|item| item.is_failure() && is_one_of(&item.uri, files));
     found
 }
 
@@ -573,6 +573,7 @@ fn format_errors(errors: &[DiagnosticItem], old: usize, cwd: Option<&Path>) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lsp::diagnostics::DiagnosticSeverity;
     use crate::lsp::encoding::{Position, Range};
 
     fn error(file: &str, message: &str) -> DiagnosticItem {

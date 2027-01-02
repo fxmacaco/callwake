@@ -2,7 +2,7 @@
 //!
 //! Network and archive work is delegated to the system `curl` and `tar`, so the
 //! binary carries no TLS or decompression code. Everything downloaded is checked
-//! against `SHA256SUMS.txt` before the installed binary is touched.
+//! against `SHA256SUMS.txt`, and for who has built it, before the installed binary is touched.
 
 use std::cmp::Ordering;
 use std::future::Future;
@@ -21,6 +21,7 @@ use tokio::time::{sleep, timeout};
 use crate::daemon::client::{query_daemon_status_if_running, stop_daemon_if_running};
 use crate::daemon::logger::default_log_dir;
 use crate::error::{CallwakeError, Result};
+use crate::provenance;
 
 /// Set to `1` or `true` to disable the passive update check in `doctor` and `ui`.
 pub const NO_UPDATE_CHECK_ENV: &str = "CALLWAKE_NO_UPDATE_CHECK";
@@ -98,6 +99,8 @@ async fn install_release(tag: &str) -> Result<()> {
     let sums = String::from_utf8_lossy(&fs::read(&sums_path)?).into_owned();
     let digest = verify_checksum(&fs::read(&archive_path)?, &sums, &archive)?;
     println!("Verified SHA-256 checksum ({digest}).");
+    check_origin(tag, &archive, &digest, work.path()).await?;
+    println!("Verified that the release workflow of callwake has built it for {tag}.");
 
     let extract_dir = work.path().join("extract");
     fs::create_dir(&extract_dir)?;
@@ -109,6 +112,23 @@ async fn install_release(tag: &str) -> Result<()> {
     let staged = StagedBinary::beside(&exe, &new_binary)?;
     stop_daemon_and_wait().await;
     staged.install(&exe)
+}
+
+/// Fails unless the release comes with a proof that its workflow has built the archive.
+async fn check_origin(tag: &str, archive: &str, digest: &str, dir: &Path) -> Result<()> {
+    let unproven = |reason: String| {
+        update_error(format!(
+            "nothing was changed, because it is not proven that {archive} comes from the release \
+             workflow of callwake: {reason}. If a later release has the same problem, this version \
+             is too old to check it: then install callwake again as described in its README"
+        ))
+    };
+    let proof = proof_name(tag);
+    let path = dir.join(&proof);
+    download(tag, &proof, &path)
+        .await
+        .map_err(|err| unproven(err.user_message()))?;
+    provenance::verify(&fs::read(&path)?, archive, digest, tag).map_err(unproven)
 }
 
 /// Stops a running daemon and waits briefly for it to release its IPC endpoint.
@@ -237,6 +257,11 @@ fn archive_name(tag: &str, target: &str) -> String {
         "tar.gz"
     };
     format!("callwake-{tag}-{target}.{ext}")
+}
+
+/// Name of the file with the signed statement about where a release was built.
+fn proof_name(tag: &str) -> String {
+    format!("callwake-{tag}.sigstore.json")
 }
 
 fn latest_release_request(limit: Duration) -> Command {

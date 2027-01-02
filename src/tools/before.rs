@@ -240,7 +240,7 @@ async fn errors_before(
     let errors = summary
         .diagnostics
         .iter()
-        .filter(|item| item.severity == DiagnosticSeverity::Error && is_one_of(&item.uri, &files));
+        .filter(|item| item.is_failure() && is_one_of(&item.uri, &files));
     let errors = errors.map(Problem::of).collect();
     Some((files, errors))
 }
@@ -261,7 +261,7 @@ async fn outline_instead(session: &Session, file: &Path, base: &Path) -> Option<
     }
     let started = Instant::now();
     let backend = ToolBackend::cli();
-    let symbols = timeout(OUTLINE_LIMIT, symbols_of(&backend, &file, &root));
+    let symbols = timeout(OUTLINE_LIMIT, symbols_of(&backend, &file, &root, None));
     let (symbols, is_indexing) = symbols.await.ok()?.ok()?;
     if symbols.is_empty() || is_indexing {
         return None;

@@ -22,6 +22,7 @@ cargo test --all-targets
 | Daemon and warm sessions | `src/daemon/server/` |
 | Language server discovery | `src/daemon/registry.rs` |
 | Communication with language servers | `src/lsp/` |
+| Languages, and what is special about one | `src/daemon/languages.rs`, and its module in `src/lsp/` |
 | Unix sockets and named pipes | `src/ipc/` |
 
 [AGENTS.md](AGENTS.md) has the full map, the invariants of the project and tips for running your build. It is written for coding agents but just as useful to people. [ARCHITECTURE.md](ARCHITECTURE.md) explains how the parts work together.

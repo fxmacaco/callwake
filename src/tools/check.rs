@@ -12,14 +12,16 @@ use crate::lsp::python::without_excluded;
 use crate::lsp::verdict::{CheckScope, CheckStatus, ScopeKind, Verdict};
 use crate::tools::dependents::{find_dependents, History};
 use crate::tools::sources::{collect_source_files, plan_check, CheckUnit, SkippedFiles};
-use crate::tools::{confine_to_workspace_of, format_path_display, format_uri_display, ToolBackend};
+use crate::tools::{
+    confine_to_workspace_of, format_path_display, format_uri_display, note_start, ToolBackend,
+};
 
 /// Files checked at the same time in a directory.
 const PARALLEL_CHECKS: usize = 8;
 
 /// Time after which no further files of a directory are checked, so that the answer arrives
 /// within the minute that MCP clients commonly allow for a call.
-const DIRECTORY_LIMIT: Duration = Duration::from_secs(45);
+pub(crate) const DIRECTORY_LIMIT: Duration = Duration::from_secs(45);
 
 /// Characters of a reason that are shown. Servers may quote the whole output of a command.
 const MAX_REASON_CHARS: usize = 300;
@@ -202,7 +204,7 @@ pub async fn execute_check_on(
 ) -> Result<DiagnosticsSummary> {
     match (target.kind, target.units.as_slice()) {
         (ScopeKind::File, [unit]) => {
-            let mut summary = check_unit(backend, target, unit, true).await?;
+            let mut summary = check_unit(backend, target, unit, true, None).await?;
             let checked = usize::from(summary.status != CheckStatus::Unavailable);
             summary.scope = Some(CheckScope {
                 package: summary.package.take(),
@@ -220,6 +222,8 @@ async fn check_unit(
     unit: &CheckUnit,
     // No other request of the target is running, so the server may be replaced for this one.
     is_alone: bool,
+    // When the first of many requests was made. Files do not have to be read again for the others.
+    started: Option<Instant>,
 ) -> Result<DiagnosticsSummary> {
     let mut params = json!({
         "file": unit.file().display().to_string(),
@@ -228,6 +232,9 @@ async fn check_unit(
         "hints": target.with_hints,
         "alone": is_alone
     });
+    if let Some(started) = started {
+        note_start(&mut params, started);
+    }
     if unit.whole_project {
         if target.kind == ScopeKind::Directory {
             params["directory"] = json!(target.path.display().to_string());
@@ -246,7 +253,8 @@ async fn check_directory(
     backend: &ToolBackend,
     target: &CheckTarget,
 ) -> Result<DiagnosticsSummary> {
-    let deadline = Instant::now() + target.time_limit;
+    let started = Instant::now();
+    let deadline = started + target.time_limit;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let merged = std::sync::Mutex::new(Merged::default());
     let work = |limit: usize| {
@@ -258,12 +266,15 @@ async fn check_directory(
                     return;
                 };
                 // On the heap, because eight of them do not fit on the stack of the main thread.
-                let request = Box::pin(check_unit(backend, target, unit, index == 0));
+                let request = check_unit(backend, target, unit, index == 0, Some(started));
+                let request = Box::pin(request);
                 let Ok(result) = timeout_at(deadline, request).await else {
                     return;
                 };
                 if let Ok(mut merged) = merged.lock() {
-                    merged.add(unit, result);
+                    let is_named =
+                        target.kind != ScopeKind::Directory && unit.file() == target.path;
+                    merged.add(unit, is_named, result);
                 }
             }
         }
@@ -271,9 +282,18 @@ async fn check_directory(
     // The first request starts the daemon and the server, which the others would only wait for.
     work(1).await;
     // All of them run on this task, since requests spend their time waiting.
-    let workers: [_; PARALLEL_CHECKS] = std::array::from_fn(|_| work(usize::MAX));
-    let [a, b, c, d, e, f, g, h] = workers;
-    tokio::join!(a, b, c, d, e, f, g, h);
+    let group = |is_needed: bool| {
+        let limit = if is_needed { usize::MAX } else { 0 };
+        let workers: [_; PARALLEL_CHECKS] = std::array::from_fn(|_| work(limit));
+        let [a, b, c, d, e, f, g, h] = workers;
+        async { tokio::join!(a, b, c, d, e, f, g, h) }
+    };
+    let waits = target.units.iter().any(|unit| {
+        // Its server waits for a while before it looks at all files that were opened until then.
+        let language = Language::from_path(unit.file());
+        language.is_ok_and(|language| language == Language::Php)
+    });
+    tokio::join!(group(true), group(waits), group(waits), group(waits));
 
     let merged = std::mem::take(
         &mut *merged
@@ -293,13 +313,16 @@ struct Merged {
     failed: Option<(CallwakeError, usize)>,
     /// The first incomplete result, the worst status and how many files they are about.
     incomplete: Option<(PathBuf, String, CheckStatus, usize)>,
+    /// What it means that the project excludes files, and how many there are. None of them was asked
+    /// for by its name.
+    excluded: Option<(String, usize)>,
 }
 
 impl Merged {
-    fn add(&mut self, unit: &CheckUnit, result: Result<DiagnosticsSummary>) {
+    fn add(&mut self, unit: &CheckUnit, is_named: bool, result: Result<DiagnosticsSummary>) {
         self.answered += 1;
         let files = unit.files.len();
-        let part = match result {
+        let mut part = match result {
             Ok(part) => part,
             Err(err) => {
                 let failed = self.failed.get_or_insert((err, 0));
@@ -307,6 +330,10 @@ impl Merged {
                 return;
             }
         };
+        if let Some(reason) = part.excluded.take().filter(|_| !is_named) {
+            self.excluded.get_or_insert((reason, 0)).1 += files;
+            return;
+        }
         if part.is_complete() {
             self.files_complete += files;
         } else {
@@ -330,6 +357,9 @@ impl Merged {
         if self.summary.first_error_elsewhere.is_none() {
             self.summary.first_error_elsewhere = part.first_error_elsewhere;
         }
+        if self.summary.limits.is_none() {
+            self.summary.limits = part.limits;
+        }
     }
 
     fn finish(self, target: &CheckTarget) -> Result<DiagnosticsSummary> {
@@ -340,6 +370,7 @@ impl Merged {
             ScopeKind::File | ScopeKind::Dependents => (&target.workspace_root, ""),
         };
         let nothing_checked = self.files_complete == 0 && self.incomplete.is_none();
+        let (excluded, files_excluded) = self.excluded.unwrap_or_default();
         let mut verdict = match (self.failed, self.incomplete) {
             (Some((err, _)), _) if nothing_checked => return Err(err),
             (Some((err, files)), _) => Verdict::partial(format!(
@@ -368,6 +399,7 @@ impl Merged {
             (None, None) if target.truncated => Verdict::partial(format!(
                 "the directory has too many files or cannot be read completely{advice}"
             )),
+            (None, None) if nothing_checked && files_excluded > 0 => Verdict::partial(excluded),
             (None, None) => Verdict::complete(),
         };
         if let Some(skipped) = target.skipped.describe() {
@@ -383,6 +415,10 @@ impl Merged {
             (a.severity, &a.uri, a.range, &a.message)
                 .cmp(&(b.severity, &b.uri, b.range, &b.message))
         });
+        // The answer for a file may name an error in another one that concerns both.
+        let found = summary.diagnostics.len();
+        summary.diagnostics.dedup();
+        summary.total_count -= found - summary.diagnostics.len();
         summary.diagnostics.truncate(target.max_diagnostics);
         summary.truncated_count = summary
             .total_count
@@ -390,7 +426,10 @@ impl Merged {
         summary.overflow_notice = (summary.truncated_count > 0)
             .then(|| format!("...and {} more", summary.truncated_count));
         summary.skipped_files = target.skipped.total();
-        summary.scope = Some(target.scope(self.files_complete));
+        let mut scope = target.scope(self.files_complete);
+        scope.files_excluded += files_excluded;
+        scope.files_total -= files_excluded;
+        summary.scope = Some(scope);
         summary.set_verdict(verdict);
         Ok(summary)
     }
@@ -466,6 +505,10 @@ pub fn format_check_text(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> St
     if let Some(note) = describe_errors_elsewhere(summary, cwd) {
         lines.push(format!("[note: {note}]"));
     }
+    let is_clean = summary.is_complete() && !summary.has_errors();
+    if let Some(limits) = summary.limits.as_ref().filter(|_| is_clean) {
+        lines.push(format!("[note: {limits}]"));
+    }
     lines.push(format_status_line(summary, cwd));
     lines.join("\n")
 }
@@ -487,6 +530,13 @@ fn format_status_line(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> Strin
 
 pub(crate) fn describe_scope(scope: &CheckScope, cwd: Option<&Path>) -> String {
     let path = format_path_display(Path::new(&scope.path), cwd);
+    let excluded = match scope.files_excluded {
+        0 => String::new(),
+        count => format!(
+            ", without {} that the project excludes",
+            describe_files(count)
+        ),
+    };
     match scope.kind {
         ScopeKind::File => match &scope.package {
             Some(package) => format!("file {path} only, compiled with package {package}"),
@@ -494,22 +544,17 @@ pub(crate) fn describe_scope(scope: &CheckScope, cwd: Option<&Path>) -> String {
         },
         ScopeKind::Directory => {
             let (checked, total) = (scope.files_checked, scope.files_total);
-            let mut text = format!("{checked} of {} in {path}", describe_files(total));
-            if scope.files_excluded > 0 {
-                let files = describe_files(scope.files_excluded);
-                text.push_str(&format!(", without {files} that the project excludes"));
-            }
-            text
+            format!("{checked} of {} in {path}{excluded}", describe_files(total))
         }
         ScopeKind::Dependents => {
             let (checked, total) = (scope.files_checked, scope.files_total);
             let files = describe_files(total);
             if scope.path.is_empty() {
                 return format!(
-                    "{checked} of {files}: the changed ones and all that depend on them"
+                    "{checked} of {files}: the changed ones and all that depend on them{excluded}"
                 );
             }
-            format!("{checked} of {files}, which are {path} and all that depend on it")
+            format!("{checked} of {files}, which are {path} and all that depend on it{excluded}")
         }
     }
 }
@@ -621,9 +666,24 @@ mod tests {
     ) -> Result<DiagnosticsSummary> {
         let mut merged = Merged::default();
         for (unit, result) in target.units.iter().zip(results) {
-            merged.add(unit, result);
+            merged.add(unit, unit.file() == target.path, result);
         }
         merged.finish(target)
+    }
+
+    #[test]
+    fn an_error_that_several_answers_name_counts_once() {
+        let target = directory(vec![unit("a.go", 1), unit("b.go", 1)]);
+        let cycle = || error("file:///repo/go.mod", 1, "import cycle");
+        let found = |own: &str| {
+            Ok(result(
+                Verdict::complete(),
+                vec![cycle(), error(own, 2, "no")],
+            ))
+        };
+        let results = vec![found("file:///repo/a.go"), found("file:///repo/b.go")];
+        let all = merge(&target, results).unwrap();
+        assert_eq!((all.total_count, all.diagnostics.len()), (3, 3));
     }
 
     #[test]
@@ -674,6 +734,14 @@ mod tests {
             text(Verdict::stale("old")),
             "[status: stale | scope: file a.ts only | old]"
         );
+        // What a server does not look at is said whenever the answer sounds as if there was nothing.
+        let mut limited = result(Verdict::complete(), Vec::new());
+        limited.limits = Some("only the syntax is checked".to_string());
+        let note = "[note: only the syntax is checked]";
+        let said = format_check_text(&limited, None);
+        assert_eq!(said, format!("No diagnostics.\n{note}\n[status: complete]"));
+        limited.set_verdict(Verdict::partial("still loading"));
+        assert!(!format_check_text(&limited, None).contains(note));
         let long = text(Verdict::unavailable("x".repeat(5_000)));
         assert!(long.starts_with("[status: unavailable | ") && long.len() < 400);
         // A result without a status, as from a server of another version.
@@ -735,6 +803,26 @@ mod tests {
             partial.reason.as_deref(),
             Some("1 file affected, first b.py: loading")
         );
+
+        // The language server was told to leave some out.
+        let excluded = || {
+            let mut summary = result(Verdict::partial("left out"), Vec::new());
+            summary.excluded = Some("left out".to_string());
+            Ok(summary)
+        };
+        let most = merge(&target, vec![clean(), excluded(), clean()]).unwrap();
+        assert!(most.is_complete());
+        let scope = most.scope.unwrap();
+        assert_eq!(scope.files_excluded + scope.files_total, 6);
+        assert_eq!(scope.files_checked, scope.files_total);
+        let all = merge(&target, vec![excluded(), excluded(), excluded()]).unwrap();
+        assert_eq!(all.reason.as_deref(), Some("left out"));
+        // What is found in such a file does not matter for the others.
+        let mut broken = excluded().unwrap();
+        broken.total_count = 1;
+        broken.set_verdict(Verdict::complete());
+        let others = merge(&target, vec![clean(), Ok(broken), clean()]).unwrap();
+        assert!(others.is_complete() && others.total_count == 0);
 
         // Only some files of a compiler run are missing.
         let mut unlinked = result(Verdict::partial("no crate"), Vec::new());

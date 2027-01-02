@@ -39,8 +39,18 @@ pub fn apply_client_config(
             add: upsert_codex_toml,
             remove: remove_codex_toml,
         },
-        ClientTarget::Claude | ClientTarget::Antigravity => FileEdit {
+        ClientTarget::Claude | ClientTarget::Antigravity | ClientTarget::Gemini => FileEdit {
             add: upsert_mcp_servers_json,
+            remove: remove_mcp_servers_json,
+        },
+        ClientTarget::Cursor => FileEdit {
+            add: |raw| upsert_mcp_server(raw, &json!({ "type": "stdio" }), &Value::Null),
+            remove: remove_mcp_servers_json,
+        },
+        ClientTarget::VsCode => FileEdit {
+            add: |raw| {
+                upsert_mcp_server(raw, &json!({ "type": "stdio" }), &json!({ "tools": ["*"] }))
+            },
             remove: remove_mcp_servers_json,
         },
     };
@@ -153,6 +163,12 @@ pub fn remove_codex_toml(raw: &str) -> Result<(String, bool)> {
 ///
 /// An entry that already starts the server stays as it is. Otherwise, only its command changes.
 pub fn upsert_mcp_servers_json(raw: &str) -> Result<(String, bool)> {
+    upsert_mcp_server(raw, &Value::Null, &Value::Null)
+}
+
+/// Like [`upsert_mcp_servers_json`], for a client that wants more in the entry: what is in `before`
+/// and `after` the command, unless it is there already.
+fn upsert_mcp_server(raw: &str, before: &Value, after: &Value) -> Result<(String, bool)> {
     let mut root = parse_json_object(raw)?;
     let servers = member(&mut root, "mcpServers", || Value::Object(Map::new()));
     let servers = servers.as_object_mut().ok_or_else(|| {
@@ -170,9 +186,19 @@ pub fn upsert_mcp_servers_json(raw: &str) -> Result<(String, bool)> {
         // Not a program, but for example the address of a server.
         *entry = Value::Object(Map::new());
     }
+    add_missing(entry, before);
     entry["command"] = json!("callwake");
     entry["args"] = json!(["mcp"]);
+    add_missing(entry, after);
     Ok((render_json(&root)?, true))
+}
+
+fn add_missing(entry: &mut Value, members: &Value) {
+    for (name, value) in members.as_object().into_iter().flatten() {
+        if entry.get(name).is_none() {
+            entry[name.as_str()] = value.clone();
+        }
+    }
 }
 
 fn parse_json_object(raw: &str) -> Result<Map<String, Value>> {

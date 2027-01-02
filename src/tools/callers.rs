@@ -3,7 +3,7 @@
 //! This only combines references and outlines, so that it works with every server, also with those
 //! that have no call hierarchy.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,11 +15,11 @@ use crate::daemon::root::confine_path_to_workspace;
 use crate::error::Result;
 use crate::lsp::uri::uri_to_path;
 use crate::tools::edits::describe_lines;
-use crate::tools::outline::{is_name, symbols_of_all, OutlineSymbol};
+use crate::tools::outline::{symbols_of_all, OutlineSymbol};
 use crate::tools::path_filter::is_production_path;
 use crate::tools::tsconfig::split_project_note;
 use crate::tools::{
-    ask_for_all, confine_symbol_query, finish_report, format_path_display, is_indexing,
+    ask_for_all, confine_symbol_query, finish_report, format_path_display, is_indexing, note_start,
     resolved_symbol, SourceLines, ToolBackend,
 };
 
@@ -118,12 +118,13 @@ pub async fn execute_callers(
     depth: usize,
 ) -> Result<CallersSummary> {
     let (file, root) = confine_symbol_query(file, symbol)?;
-    let deadline = Instant::now() + TIME_LIMIT;
-    let first = uses_of(backend, &file, symbol, line_hint, &root).await?;
+    let started = Instant::now();
+    let first = uses_of(backend, &file, symbol, line_hint, &root, started).await?;
     let mut search = Search {
         backend,
         root: &root,
-        deadline,
+        started,
+        deadline: started + TIME_LIMIT,
         with_tests: !is_production_path(&format_path_display(&file, Some(&root))),
         outlines: HashMap::new(),
         source: SourceLines::new(&root),
@@ -141,6 +142,7 @@ pub async fn execute_callers(
             has_callers: true,
         }],
         indexing: first.indexing,
+        gaps: first.gap.clone().into_iter().collect(),
         failed: 0,
     };
     let mut level = search.add_callers(vec![(0, first)]).await;
@@ -156,6 +158,7 @@ pub async fn execute_callers(
     }
 
     let mut notes: Vec<String> = split_project_note(&file, &root).into_iter().collect();
+    notes.extend(std::mem::take(&mut search.gaps));
     if search.failed > 0 {
         notes.push(format!(
             "the callers of {} more could not be determined in time",
@@ -183,22 +186,27 @@ pub(crate) struct Uses {
     /// Those in the workspace.
     pub(crate) uses: Vec<Use>,
     pub(crate) indexing: bool,
+    /// Why there may be more uses.
+    pub(crate) gap: Option<String>,
 }
 
-/// Returns the uses of `symbol` in `file`, both of which have to be in `root`. `line` is 1-based.
+/// Returns the uses of `symbol` in `file`, both of which have to be in `root`. `line` is 1-based. For
+/// `started`, see [`note_start`].
 pub(crate) async fn uses_of(
     backend: &ToolBackend,
     file: &Path,
     symbol: &str,
     line: Option<u32>,
     root: &Path,
+    started: Instant,
 ) -> Result<Uses> {
-    let params = json!({
+    let mut params = json!({
         "file": file.display().to_string(),
         "workspace_root": root.display().to_string(),
         "symbol": symbol,
         "line_hint": line
     });
+    note_start(&mut params, started);
     let response = backend.request("lsp/impact", params, true).await?;
     let (name, position) = resolved_symbol(&response, symbol)?;
     // Servers spell the same path in different ways.
@@ -229,12 +237,14 @@ pub(crate) async fn uses_of(
         line: position.line + 1,
         uses,
         indexing: is_indexing(&response),
+        gap: response["gap"].as_str().map(str::to_string),
     })
 }
 
 struct Search<'a> {
     backend: &'a ToolBackend,
     root: &'a Path,
+    started: Instant,
     deadline: Instant,
     /// Whether tests are listed like all others, because the function is part of one.
     with_tests: bool,
@@ -243,6 +253,8 @@ struct Search<'a> {
     /// The first one is the function itself.
     nodes: Vec<Node>,
     indexing: bool,
+    /// Why there may be more uses.
+    gaps: BTreeSet<String>,
     /// Callers whose own callers are unknown.
     failed: usize,
 }
@@ -254,7 +266,14 @@ impl Search<'_> {
             let ask = |at: usize| {
                 let node = &self.nodes[level[at]];
                 let (file, line) = (&node.place.file, Some(node.place.line));
-                uses_of(self.backend, file, &node.name, line, self.root)
+                uses_of(
+                    self.backend,
+                    file,
+                    &node.name,
+                    line,
+                    self.root,
+                    self.started,
+                )
             };
             ask_for_all(level.len(), self.deadline, ask).await
         };
@@ -262,6 +281,7 @@ impl Search<'_> {
         for (index, answer) in level.iter().zip(answers) {
             if let Some(Ok(uses)) = answer {
                 self.indexing |= uses.indexing;
+                self.gaps.extend(uses.gap.clone());
                 found.push((*index, uses));
             } else {
                 self.failed += 1;
@@ -403,7 +423,7 @@ impl Container {
             // A variable in a function is a part of it. What is passed to another function has no
             // name of its own.
             let is_candidate = symbol.is_function() || symbol.is_container() || !is_in_function;
-            if is_candidate && !is_module(symbol) && is_name(symbol.bare_name())
+            if is_candidate && !is_module(symbol) && symbol.has_name()
                 || symbol.is_container() && !is_module(symbol)
             {
                 best = Some(symbol);
@@ -539,6 +559,8 @@ fn push_callers(of: &Caller, depth: usize, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::languages::Language;
+    use crate::tools::outline::Word;
 
     fn symbol(
         kind: &str,
@@ -547,6 +569,7 @@ mod tests {
         children: &[OutlineSymbol],
     ) -> OutlineSymbol {
         OutlineSymbol {
+            word: Word::of(name, kind, Language::Java),
             name: name.to_string(),
             kind: kind.to_string(),
             detail: None,

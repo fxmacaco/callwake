@@ -1,20 +1,22 @@
 #!/usr/bin/env node
 // Compares what `callwake check` and `callwake hook` say about broken code with the verdict of the
 // compilers: `cargo check`, `tsc`, `pyright` and, if asked for, `go build`, `dotnet build`,
-// Gradle and `clang++` or `g++`. Looks for false cleans, which are answers that report no error
-// although the compiler rejects the code.
+// Gradle, `clang++` or `g++`, and the tools of the languages in `truth-languages.mjs`. Looks for
+// false cleans, which are answers that report no error although the compiler rejects the code.
 //
 //   cargo build --release --locked
 //   node scripts/truth-harness.mjs [--bin <callwake>]
-//        [--only rust,typescript,python,go,csharp,java,kotlin,cpp] [--runs 300]
+//        [--only rust,typescript,python,go,csharp,java,kotlin,cpp,dart,php,lua,luau,elixir,vue,
+//                svelte,zig,scala,powershell,bash,sorbet,swift,gleam] [--runs 300]
 //        [--workers 3] [--suite cases,regressions] [--rounds 20] [--match <part of the name>]
 //        [--path <dir with servers and compilers>]... [--json <file>]
-//        [--typescript-server vtsls|tsc|typescript-language-server]
+//        [--typescript-server vtsls|tsc|typescript-language-server] [--trace]
 //
 // Every run restores the working code and asks about that, then writes an error and asks at once.
 // The channels take turns: `check`, `hook` and the MCP tool. Each worker has its own daemon, so
 // yours is neither used nor stopped. The regressions then repeat what once led to a false clean:
 // edits during a check, edits that keep the size and time of a file, and special projects.
+// With `--trace`, every answer is shown in the order in which it came.
 //
 // Exit code 0: no false clean and every answer states its status. 1: the opposite. 2: tools are
 // missing for all selected ecosystems, nothing was compared.
@@ -26,6 +28,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { defaultBinary, hardware, median, p95 } from "./lib.mjs";
+import { languages } from "./truth-languages.mjs";
 
 const { values: opt } = parseArgs({
   options: {
@@ -38,6 +41,7 @@ const { values: opt } = parseArgs({
     rounds: { type: "string", default: "20" },
     path: { type: "string", multiple: true, default: [] },
     json: { type: "string" },
+    trace: { type: "boolean", default: false },
     "typescript-server": { type: "string" },
   },
 });
@@ -78,6 +82,12 @@ function findCommand(name) {
     if (script && fs.existsSync(path.join(dir, script))) return [process.execPath, path.join(dir, script)];
   }
   return null;
+}
+
+/** Returns the file with this path below one of the directories, which need not be a program. */
+function findFile(name) {
+  const dirs = SEARCH_PATH.split(path.delimiter).filter(Boolean);
+  return dirs.map((dir) => path.join(dir, name)).find((file) => fs.existsSync(file)) ?? null;
 }
 
 /** Returns the newest Gradle that some project has already downloaded through its wrapper. */
@@ -319,7 +329,9 @@ const CSHARP = {
     { name: "new callee, caller asked", files: { "Core/Fee.cs": "namespace Shop.Core;\n\npublic static class Fee\n{\n    public static int Of(int net) => net;\n}\n", "Core/Cart.cs": CS_USER.replace("Price.Total(item)", "Fee.Of(item, 1)") } },
     { name: "error in one file, directory", files: cs('public static int A() => "text";'), target: ".", directory: true },
     { name: "callee changed, directory", files: { "Core/Price.cs": CS_CHANGED_PRICE }, target: ".", directory: true },
-    { name: "callee renamed, dependents asked", files: { "Core/Price.cs": CS_PRICE.replace("class Price", "class Cost") }, target: "Core/Price.cs", dependents: true },
+    { name: "callee renamed, dependents asked", files: { "Core/Price.cs": CS_PRICE.replace("class Price", "class Worth") }, target: "Core/Price.cs", dependents: true },
+    { name: "broken project file", files: { "Core/Core.csproj": csproj("").replace("<Project", "<Project <") }, project: true },
+    { name: "broken project file, asked where it is used", files: { "Core/Core.csproj": csproj("").replace("<Project", "<Project <") }, target: "App/Program.cs", project: true },
     { name: "reference removed from project", files: { "App/App.csproj": csproj("", "    <OutputType>Exe</OutputType>\n") }, target: "App/Program.cs" },
     { name: "settings for all projects", files: { "Directory.Build.props": "<Project>\n  <PropertyGroup>\n    <LangVersion>9.0</LangVersion>\n  </PropertyGroup>\n</Project>\n" } },
   ],
@@ -377,6 +389,7 @@ const KOTLIN = {
     { name: "callee renamed, dependents asked", files: { [`${KT}/Price.kt`]: KT_PRICE.replace("total", "gross") }, target: `${KT}/Price.kt`, dependents: true },
     { name: "options of the build", files: { "core/build.gradle.kts": `${KT_BUILD}\nkotlin {\n    explicitApi()\n}\n` } },
     { name: "dependency removed from build", files: { "app/build.gradle.kts": KT_BUILD }, target: KT_MAIN },
+    { name: "broken build", files: { "core/build.gradle.kts": `${KT_BUILD}\nval x = (((\n` }, project: true },
   ],
   async compile(dir, env) {
     // `gradlew` is a script, which Windows can only start through a shell.
@@ -427,6 +440,7 @@ const JAVA = {
     { name: "callee deleted, directory", files: { [`${JAVA_CORE}/Price.java`]: null }, target: ".", directory: true },
     { name: "callee renamed, dependents asked", files: { [`${JAVA_CORE}/Price.java`]: JAVA_PRICE.replace("total", "gross") }, target: `${JAVA_CORE}/Price.java`, dependents: true },
     { name: "dependency removed from build", files: { "app/build.gradle": JAVA_APP_BUILD.replace("implementation project(':core')", "") }, target: JAVA_MAIN },
+    { name: "broken build", files: { "core/build.gradle": "plugins {\n    id 'java-library'\n" }, project: true },
   ],
   async compile(dir, env) {
     const done = await exec(this.tools.java, ["-cp", GRADLE.jar, "org.gradle.launcher.GradleMain", "classes", "--continue", "--console=plain", "-q"], { cwd: dir, env });
@@ -464,6 +478,11 @@ const GO = {
     { name: "callee in other module, caller asked", files: { "core/cart.go": GO_USER.replace("Sum()", "Sum(tax int)") }, target: "app/main.go" },
     { name: "callee deleted, caller asked", files: { "core/price.go": null } },
     { name: "new callee, caller asked", files: { "core/fee.go": "package core\n\nfunc fee(net int, tax int) int { return net + tax }\n", ...go("var A = fee(1)") } },
+    // Only reported in the first file that imports the package.
+    { name: "package gone, second file that uses it asked", files: { "core/cart.go": GO_USER.replace("package core\n", 'package core\n\nimport "example.test/core/fee"\n\nvar A = fee.Of(1)\n'), "core/before.go": 'package core\n\nimport "example.test/core/fee"\n\nvar B = fee.Of(2)\n' }, project: true },
+    { name: "import cycle, file that closes it asked", files: { "core/price.go": GO_PRICE.replace("package core\n", 'package core\n\nimport "example.test/core/fee"\n\nvar A = fee.Of(1)\n'), "core/fee/fee.go": 'package fee\n\nimport "example.test/core"\n\nfunc Of(net int) int { return core.Total(net) }\n' }, target: "core/price.go", project: true },
+    { name: "import cycle between modules, caller asked", files: { "core/price.go": GO_PRICE.replace("package core\n", 'package core\n\nimport "example.test/app/fee"\n\nvar A = fee.Of(1)\n'), "app/fee/fee.go": 'package fee\n\nimport "example.test/core"\n\nfunc Of(net int) int { return core.Total(net) }\n' }, target: "core/price.go", project: true },
+    { name: "broken go.mod", files: { "core/go.mod": "modul example.test/core\n\ngo 1.22\n" }, project: true },
     { name: "module gone, caller asked", files: { "core/cart.go": null, "core/price.go": null }, target: "app/main.go" },
     { name: "error in one file, directory", files: go('func A() int { return "text" }'), target: "core", directory: true },
     { name: "callee changed, directory", files: { "core/price.go": GO_CHANGED_PRICE }, target: "core", directory: true },
@@ -490,6 +509,7 @@ const CPP = {
     [CPP_MAIN]: '#include "cart.h"\n\nint main() {\n  Cart cart;\n  cart.add(100);\n  return cart.sum() == total(100) ? 0 : 1;\n}\n',
   },
   target: "core/cart.cpp",
+  user: CPP_MAIN,
   hint: "\nstatic int elsewhere() { return 0; }\n",
   cases: [
     { name: "undefined name", files: cpp("int a() { return missing; }") },
@@ -509,7 +529,7 @@ const CPP = {
     { name: "options changed, header asked", files: { "compile_flags.txt": "-std=c++17\n-Icore\n-Dint=\n" }, target: "core/cart.h" },
     { name: "error in one file, directory", files: cpp('int a() { return "text"; }'), target: "core", directory: true },
     { name: "header changed, directory", files: { "core/cart.h": CPP_HEADER.replace("int total(int net)", "int total(int net, int tax)") }, target: "app", directory: true },
-    { name: "callee renamed, dependents asked", files: { "core/cart.h": CPP_HEADER.replace("sum()", "amount()"), "core/cart.cpp": CPP_USER.replace("Cart::sum()", "Cart::amount()") }, target: "core/cart.h", dependents: true },
+    { name: "callee renamed, dependents asked", files: { "core/cart.h": CPP_HEADER.replace("sum()", "all()"), "core/cart.cpp": CPP_USER.replace("Cart::sum()", "Cart::all()") }, target: "core/cart.h", dependents: true },
   ],
   async compile(dir, env) {
     const sources = ["core/cart.cpp", CPP_MAIN];
@@ -521,9 +541,15 @@ const CPP = {
   },
 };
 
-const ECOSYSTEMS = { rust: RUST, typescript: TYPESCRIPT, python: PYTHON, go: GO, csharp: CSHARP, java: JAVA, kotlin: KOTLIN, cpp: CPP };
+const ECOSYSTEMS = { rust: RUST, typescript: TYPESCRIPT, python: PYTHON, go: GO, csharp: CSHARP, java: JAVA, kotlin: KOTLIN, cpp: CPP, ...languages({ find, findCommand, findFile, exec, windows: WINDOWS }) };
 
 // --- Asking callwake ------------------------------------------------------------------------------
+
+/** Removes the link to packages of others, so that nothing follows it when the project is deleted. */
+function unlinkPackages(dir) {
+  const link = path.join(dir, "node_modules");
+  if (fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(link);
+}
 
 /** A project with a daemon of its own. */
 class Worker {
@@ -553,7 +579,7 @@ class Worker {
       for (const folder of [["callwake"], [".config", "callwake"]]) {
         const config = path.join(home, ...folder);
         fs.mkdirSync(config, { recursive: true });
-        fs.writeFileSync(path.join(config, "config.toml"), `[security]\ntrusted_workspaces = ['${this.dir}']\n`);
+        fs.writeFileSync(path.join(config, "config.toml"), `[security]\ntrusted_workspaces = ['${this.dir}']\n${ecosystem.config ?? ""}`);
       }
     }
   }
@@ -579,7 +605,7 @@ class Worker {
 
   /** Makes the working code the last commit. Others do not have to be in a repository. */
   async commit() {
-    fs.writeFileSync(path.join(this.dir, ".gitignore"), "bin/\nobj/\nbuild/\ntarget/\n.gradle/\n.kotlin/\n");
+    fs.writeFileSync(path.join(this.dir, ".gitignore"), "obj/\nbuild/\ntarget/\n.gradle/\n.kotlin/\nnode_modules\n.dart_tool/\n_build/\n.expert/\n.bloop/\n.metals/\n.build/\n.zig-cache/\n");
     const identity = ["-c", "user.name=harness", "-c", "user.email=harness@example.invalid", "-c", "commit.gpgsign=false"];
     for (const args of [["init", "-q"], ["add", "-A"], [...identity, "commit", "-q", "-m", "working code"]]) {
       assert.equal((await exec(find("git"), args, { cwd: this.dir, env: this.toolEnv })).code, 0, `git ${args.join(" ")}`);
@@ -622,21 +648,35 @@ class Worker {
   async close() {
     this.mcp?.child.stdin.end();
     await exec(BINARY, ["stop"], { cwd: this.dir, env: this.env });
+    unlinkPackages(this.dir);
   }
 }
 
-/** Reads an answer of any version. Before 0.7.2, no output or exit code 0 without errors meant clean. */
-function interpret(channel, answer) {
+/** Reads an answer of any version. Warnings only count where errors may be called that. */
+function interpret(channel, answer, { warnings = false } = {}) {
+  return judge(channel, answer, warnings ? [...answer.text.matchAll(/^\[warning\] /gm)].length : 0);
+}
+
+/** Tells what an answer says. Before 0.7.2, no output or exit code 0 without errors meant clean. */
+function judge(channel, answer, warnings) {
   const { code, text } = answer;
   const status = text.match(channel === "hook" ? /^\[callwake\] (\w+): / : /\[status: (\w+)/)?.[1] ?? null;
-  const reported = channel === "hook" ? [...text.matchAll(/^ {2}(L\d+:\d+|\d+ errors? in other files)/gm)].length : [...text.matchAll(/^\[error\] /gm)].length;
-  const codes = new Set([...text.matchAll(/^\[error\] .*?:\d+:\d+ \(([^)]+)\)/gm)].map(([, found]) => found));
+  const reported = channel === "hook" ? [...text.matchAll(/^ {2}(L\d+:\d+|\d+ errors? in other files)/gm)].length : warnings + [...text.matchAll(/^\[error\] /gm)].length;
+  const codes = new Set([...text.matchAll(/^\[(?:error|warning)\] .*?:\d+:\d+ \(([^)]+)\)/gm)].map(([, found]) => found));
   const incomplete = status ? status !== "complete" : code === 3 || answer.isError || (code !== 0 && code !== null) || text.includes("still indexing");
   const consistent = Boolean(status) && (code === null || STATUS_BY_EXIT[code]?.includes(status)) && (channel === "hook" || status === "unavailable" || text.includes("| scope: "));
   return { status, reported, codes, clean: !incomplete && reported === 0, complete: !incomplete, declared: consistent };
 }
 
 const CHANNELS = ["check", "hook", "mcp"];
+
+/** Shows every answer in the order in which one project got them, for the search of a cause. */
+function trace(index, scenario, channel, { ms, text }) {
+  if (opt.trace) console.error(`${new Date().toISOString().slice(11, 23)} project ${index}, ${scenario}, ${channel}, ${Math.round(ms)} ms: ${text.replaceAll(/\s+/g, " ").slice(0, 160)}`);
+}
+
+/** The projects that only the compilers see. */
+const unlinkAfter = [];
 
 async function runEcosystem(name, temp) {
   const ecosystem = ECOSYSTEMS[name];
@@ -656,7 +696,7 @@ async function runEcosystem(name, temp) {
   oracle.write({});
   await ecosystem.prepare?.(oracle.dir, oracle.toolEnv);
   const working = await ecosystem.compile(oracle.dir, oracle.toolEnv);
-  assert.ok(!working.rejected, `the compiler rejects the working ${name} code`);
+  assert.ok(!working.rejected, `the compiler rejects the working ${name} code\n${working.said ?? ""}`);
   for (const step of plan) {
     const target = step.scenario.target ?? ecosystem.target;
     step.target = target;
@@ -666,12 +706,14 @@ async function runEcosystem(name, temp) {
     step.truth = await ecosystem.compile(oracle.dir, oracle.toolEnv);
     assert.ok(step.truth.rejected, `the compiler accepts ${name}: ${step.scenario.name}`);
     const located = step.truth.errors.filter(({ file }) => step.scenario.directory || step.scenario.dependents || file === target);
-    assert.ok(step.scenario.project || located.length, `no error in ${target} for ${name}: ${step.scenario.name}`);
+    assert.ok(step.scenario.project || located.length, `no error in ${target} for ${name}: ${step.scenario.name}\n${step.truth.said ?? ""}`);
     step.expected = new Set(located.map(({ code }) => code).filter(Boolean));
   }
+  unlinkAfter.push(oracle.dir);
   const cleanHinted = { [ecosystem.target]: ecosystem.base[ecosystem.target] + ecosystem.hint };
   oracle.write(cleanHinted);
-  assert.ok(!(await ecosystem.compile(oracle.dir, oracle.toolEnv)).rejected, `the hint breaks ${name}`);
+  const hinted = await ecosystem.compile(oracle.dir, oracle.toolEnv);
+  assert.ok(!hinted.rejected, `the hint breaks ${name}\n${hinted.said ?? ""}`);
 
   const records = [];
   let next = 0;
@@ -693,15 +735,17 @@ async function runEcosystem(name, temp) {
         const round = Math.floor(run / plan.length);
         // The hook is only about files.
         const { directory, dependents } = step.scenario;
-        const channel = directory || dependents ? ["check", "mcp"][round % 2] : CHANNELS[(run + round) % CHANNELS.length];
+        const channel = directory || dependents || ecosystem.noHook ? ["check", "mcp"][round % 2] : CHANNELS[(run + round) % CHANNELS.length];
         worker.write(run % 2 ? cleanHinted : {});
         const before = await worker.ask(channel, step.target === "src/bin/tool.rs" ? ecosystem.target : step.target, dependents);
-        records.push({ kind: "working", class: "working code", channel, ...interpret(channel, before), ms: before.ms, text: before.text });
+        records.push({ kind: "working", class: "working code", channel, ...interpret(channel, before, ecosystem), ms: before.ms, text: before.text });
+        trace(index, "working code", channel, before);
         worker.write(step.files);
         const answer = await worker.ask(channel, step.target, dependents);
-        const seen = interpret(channel, answer);
+        const seen = interpret(channel, answer, ecosystem);
         const missed = channel !== "hook" && seen.complete && !seen.clean ? [...step.expected].filter((code) => !seen.codes.has(code)) : [];
         records.push({ kind: "broken", class: step.scenario.name, hinted: step.hinted, folder: worker.folder, channel, ...seen, missed, ms: answer.ms, text: answer.text });
+        trace(index, step.scenario.name, channel, answer);
       }
     } finally {
       await worker.close();
@@ -836,6 +880,20 @@ const REGRESSIONS = [
   { ecosystem: "python", name: "same size and time, file itself", base: { ...withoutSources(PYTHON, ".py"), "src/rates.py": "rate: int = 12345\n" }, broken: { "src/rates.py": 'rate: int = "123"\n' }, target: "src/rates.py", frozen: true },
   { ecosystem: "python", name: "same size and time, open dependency", base: { ...withoutSources(PYTHON, ".py"), "src/rates.py": PY_RATE.fine, "src/user.py": PY_RATE_USER }, broken: { "src/rates.py": PY_RATE.broken }, target: "src/user.py", warm: ["src/rates.py"], frozen: true },
   { ecosystem: "python", name: "same size and time, closed dependency", base: { ...withoutSources(PYTHON, ".py"), "src/rates.py": PY_RATE.fine, "src/user.py": PY_RATE_USER }, broken: { "src/rates.py": PY_RATE.broken }, target: "src/user.py", frozen: true },
+  ...Object.entries(ECOSYSTEMS).flatMap(([ecosystem, { base, cases, target: main, user: target = main }]) => {
+    const renamed = cases.find(({ name }) => name.startsWith("callee renamed"));
+    const isSameSize = renamed && Object.entries(renamed.files).every(([name, text]) => text?.length === base[name]?.length);
+    // These compilers themselves take a file with the same size and time for unchanged.
+    const frozen = !["rust", "zig"].includes(ecosystem);
+    if (!isSameSize) return [];
+    const name = `same size${frozen ? " and time" : ""}, renamed callee`;
+    // A server may only look at other files again if it is told to, and not with every edit.
+    const edited = { [target]: (renamed.files[target] ?? base[target]).replace(/\n$/, " ") };
+    return [
+      { ecosystem, name, base, broken: renamed.files, target, frozen },
+      { ecosystem, name: `${name} and edit`, base, broken: { ...renamed.files, ...edited }, target, frozen },
+    ];
+  }),
 ];
 
 async function runRegression(regression, index, temp) {
@@ -849,12 +907,15 @@ async function runRegression(regression, index, temp) {
 
   const oracle = new Worker(scenario, 98, root);
   oracle.write(fresh(0));
+  await ecosystem.prepare?.(oracle.dir, oracle.toolEnv);
   assert.ok(!(await ecosystem.compile.call(ecosystem, oracle.dir, oracle.toolEnv)).rejected, `the compiler rejects the working code of: ${regression.name}`);
   oracle.write({ ...fresh(0), ...regression.broken });
   const truth = await ecosystem.compile.call(ecosystem, oracle.dir, oracle.toolEnv);
   assert.ok(truth.rejected, `the compiler accepts: ${regression.name}`);
   const isDirectory = target === ".";
-  const expected = new Set(truth.errors.filter(({ file }) => isDirectory || file === target).map(({ code }) => code).filter(Boolean));
+  const located = truth.errors.filter(({ file }) => isDirectory || file === target);
+  const expected = new Set(located.map(({ code }) => code).filter(Boolean));
+  assert.ok(located.length || !regression.name.includes("renamed callee"), `no error in ${target}: ${regression.name}`);
   if (frozen || regression.name.includes("same size")) {
     for (const [name, text] of Object.entries(regression.broken)) assert.equal(text.length, regression.base[name].length, `${regression.name}: the edit changes the size`);
   }
@@ -863,7 +924,7 @@ async function runRegression(regression, index, temp) {
   const started = Date.now();
   const result = { ecosystem: regression.ecosystem, regression: regression.name, answers: 0, false_clean: 0, missed_codes: 0, false_alarms: 0, complete: 0, working_not_complete: 0, examples: [] };
   const judge = (answer, channel = "check") => {
-    const seen = interpret(channel, answer);
+    const seen = interpret(channel, answer, ecosystem);
     const missed = seen.complete && !seen.clean && [...expected].some((code) => !seen.codes.has(code));
     result.answers++;
     result.complete += Number(seen.complete);
@@ -873,6 +934,7 @@ async function runRegression(regression, index, temp) {
   };
   try {
     worker.write(fresh(0), time);
+    await ecosystem.prepare?.(worker.dir, worker.toolEnv);
     const deadline = Date.now() + 120_000;
     while ((await worker.ask("check", target)).code !== 0 && Date.now() < deadline);
     let effort = 1;
@@ -899,7 +961,7 @@ async function runRegression(regression, index, temp) {
         continue;
       }
       for (const file of [...(regression.warm ?? []), target]) {
-        const seen = interpret("check", await worker.ask("check", file));
+        const seen = interpret("check", await worker.ask("check", file), ecosystem);
         result.working_not_complete += Number(!seen.complete);
         result.false_alarms += Number(seen.complete && seen.reported > 0);
       }
@@ -942,6 +1004,7 @@ try {
     regressions = (await inTurns(tasks, WORKERS)).filter(Boolean);
   }
 } finally {
+  unlinkAfter.forEach(unlinkPackages);
   if (RUNTIME) fs.rmSync(RUNTIME, { recursive: true, force: true });
   // Servers may take a moment to let go of their directories.
   try {

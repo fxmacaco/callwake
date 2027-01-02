@@ -4,7 +4,7 @@
 
 *Trace a symbol from definition to use.*
 
-Which files call this function? Where is its return type defined? Callwake keeps language servers running between queries so your editor or coding agent can look up references, types and diagnostics as you work. It renames symbols, moves files and deletes unused code, and takes that back if it breaks something. It reviews your changes before a commit, runs only the tests that they affect, and does not let Claude Code finish while its edits leave errors behind. A single Rust binary provides the CLI, daemon and MCP server for TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, C#, C and C++.
+Which files call this function? Where is its return type defined? Callwake keeps language servers running between queries so your editor or coding agent can look up references, types and diagnostics as you work. It renames symbols, moves files and deletes unused code, and takes that back if it breaks something. It reviews your changes before a commit, runs only the tests that they affect, and does not let Claude Code finish while its edits leave errors behind. A single Rust binary provides the CLI, daemon and MCP server for [23 languages](#supported-language-servers), from TypeScript, Python, Rust, Java and C++ to PHP, Dart, Swift, Lua and Bash, and for any other that has a language server.
 
 The dashboard shows daemon status while it discovers installed language servers in the background. The CLI command is `callwake`.
 
@@ -24,7 +24,7 @@ On macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/fxmacaco/callwake/main/install.sh | sh
 ```
 
-Both download the binary of the latest [release](https://github.com/fxmacaco/callwake/releases) for x86-64 or ARM and verify its checksum. Then they start `callwake setup`, which looks at the languages of your projects, lists what is missing, and asks before it installs language servers and adds Callwake to Claude Code, Codex or Antigravity. Run it again at any time, in the directory with your projects:
+Both download the binary of the latest [release](https://github.com/fxmacaco/callwake/releases) for x86-64 or ARM and verify its checksum. Then they start `callwake setup`, which looks at the languages of your projects, lists what is missing, and asks before it installs language servers and adds Callwake to Claude Code, Codex, Antigravity, Gemini CLI, Cursor or VS Code. Run it again at any time, in the directory with your projects:
 
 ```bash
 callwake setup
@@ -34,15 +34,14 @@ callwake setup
 
 To build Callwake yourself, run `cargo install --path . --locked` in a checkout, and again after updating it.
 
-## New in 1.2
+## New in 1.3
 
-- **C# and Kotlin**, next to the eight languages from before.
-- **`callwake map`** describes a project in about a page: where it starts, and which files the others need most.
-- **`callwake check --fix`** adds missing imports and removes unused ones, and **`callwake undo`** takes back the last change that Callwake has made.
-- **`callwake unused`** also finds files and libraries that nothing uses.
-- **Claude Code** gets an outline before it reads a huge file, and is only kept from finishing by errors that it has caused.
-- **Fewer wrong answers.** Comparing eight languages with their compilers has shown about ten mistakes, which are corrected.
-- **Since 1.2.1**, changes that macOS reports late or out of order are no longer misunderstood, and `callwake undo` no longer depends on the clock of the computer.
+- **13 more languages**: Dart with Flutter, PHP, Vue, Svelte, Lua, Luau for Roblox, Elixir, Swift, PowerShell, Bash, Zig, Scala, and Ruby with or without Sorbet.
+- **Any other language**: name its language server [in your configuration](docs/CONFIGURATION.md#other-languages), and every command works for it as far as the server can do it.
+- **Faster Java.** In a plugin with 303 classes, checking everything that depends on a file takes 4.4 s instead of 45 s without a complete answer, and a single file 0.3 s instead of 1.9 s.
+- **Gemini CLI, Cursor and VS Code** are set up by `callwake install`, like Claude Code, Codex and Antigravity.
+- **`callwake update`** only installs a release that was built from this repository on GitHub, and proves that by its signature.
+- **Fewer wrong answers.** A large project in every language and about two thousand planted errors have shown more cases in which broken code was called clean, also in the languages from before. All are corrected.
 
 The list of MCP tools has not become longer. If you use the hooks of Claude Code, run `callwake install --client claude --with-hook` once after updating from 1.1 or earlier. [The changelog](CHANGELOG.md) has everything.
 
@@ -75,7 +74,7 @@ Callwake works with any MCP client that supports stdio, with protocol versions f
 }
 ```
 
-`callwake install --print-config json` prints this snippet, and `toml` prints it for TOML clients. `callwake install --dry-run` previews automatic setup for supported clients, and `callwake install` applies it and keeps a `.callwake.bak` backup of each file it changes, from which `--uninstall` restores the original. With `--client claude --with-hook`, Claude Code also gets the errors of every file it edits right after the edit, and an outline before it reads a huge file. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+`callwake install --print-config json` prints this snippet, and `toml` prints it for TOML clients. `callwake install --dry-run` previews automatic setup for Claude Code, Codex, Antigravity, Gemini CLI, Cursor and VS Code, and `callwake install` applies it and keeps a `.callwake.bak` backup of each file it changes, from which `--uninstall` restores the original. With `--client claude --with-hook`, Claude Code also gets the errors of every file it edits right after the edit, and an outline before it reads a huge file. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 | Tool | Returns |
 | --- | --- |
@@ -139,7 +138,7 @@ callwake outline src/router.ts
 | `callwake bench` | Compare your own checker with a warm daemon |
 | `callwake stats` | Time and token totals in the terminal |
 | `callwake ui` | The same totals in a local dashboard (`127.0.0.1:4747`) |
-| `callwake update` | Install the latest release, or only look for one with `--check` |
+| `callwake update` | Install the latest release, after checking that it was built from this repository, or only look for one with `--check` |
 
 ### What a result covers
 
@@ -149,6 +148,8 @@ Every answer of `check` and `hook` states its status and scope. Only `complete` 
 No diagnostics.
 [status: complete | scope: file src/router.ts only]
 ```
+
+Some languages have no compiler that knows the types, and some files switch their checks off. Then a clean answer has one more line with what was not looked for, such as `[note: @ts-nocheck switches off the checks of this file]`.
 
 | Status | Meaning | Exit code |
 | --- | --- | ---: |
@@ -163,10 +164,10 @@ An answer that calls broken code clean would be worse than none. To look for the
 
 | Errors written into | Kinds or number | Missed by Callwake | False alarms |
 | --- | --- | ---: | ---: |
-| Small projects in eight languages | 140 kinds, each at least twice | 0 | 0 |
+| Small projects in 22 languages | @KINDS@ kinds, each at least twice | 0 | 0 |
 | Copies of five real projects in Python, Java, Rust and C++ | 147, of which the compilers reject 125 | 0 | 0 |
 
-This does not prove that there are no mistakes. The second test has found one, and a third one, about how macOS reports changed files, has found three. All are corrected. [How it works, and what it does not cover](docs/TESTING.md).
+Besides that, every command was tried in a large generated project for each language, with up to 300 files. This does not prove that there are no mistakes: each of these tests has found some. All are corrected. [How it works, and what it does not cover](docs/TESTING.md).
 
 There is no telemetry. Calls are recorded locally in JSON, and the dashboard binds only to `127.0.0.1`. `doctor` and `ui` look for a new release at most once a day; set `CALLWAKE_NO_UPDATE_CHECK=1` to turn that off.
 
@@ -182,14 +183,29 @@ There is no telemetry. Calls are recorded locally in JSON, and the dashboard bin
 | Kotlin | `kotlin-lsp` of JetBrains, which is still an alpha version, only in trusted projects |
 | C# | `roslyn-language-server` of Microsoft, `csharp-ls`, only in trusted projects |
 | C, C++ | `clangd` |
+| Dart, Flutter | `dart`, which comes with the language |
+| PHP | `phpantom_lsp` |
+| Vue | The TypeScript server with the plugin of Vue, only in trusted projects |
+| Svelte | `svelte-language-server` |
+| Lua | `lua-language-server` |
+| Luau, Roblox | `luau-lsp` |
+| Elixir | `expert`, the official server, only in trusted projects |
+| Swift | `sourcekit-lsp`, which comes with the language, only in trusted projects |
+| Scala | `metals`, only in trusted projects |
+| Zig | `zls`, and `zig` for `check`, completely only in trusted projects |
+| Ruby | `sorbet` if the project uses it, otherwise `ruby-lsp`, which only knows syntax and style, only in trusted projects |
+| PowerShell | PowerShell Editor Services, and PSScriptAnalyzer for `check`, which do not know types |
+| Bash | `bash-language-server`, and `shellcheck` for `check` |
+| [Any other](docs/CONFIGURATION.md#other-languages) | The one that you name in your configuration |
 
-If a project uses TypeScript 7, `tsc` is asked first, because the other two cannot run that version.
+Each language with its limits is described in [the configuration](docs/CONFIGURATION.md#language-servers). If a project uses TypeScript 7, `tsc` is asked first, because the other two cannot run that version.
 
 Callwake uses the servers on your `PATH` and those that `callwake setup` has installed. Those that come with a project (`.venv`, `node_modules/.bin`) only run once you have added it to [`trusted_workspaces`](docs/CONFIGURATION.md#trusted-workspaces), because a repository could ship anything under these names.
 
 ## Trade-offs
 
-- **It needs an installed language server**, or Cargo for `check` on Rust. Callwake has no parser or type checker of its own.
+- **It needs an installed language server**, or the compiler for `check` on Rust and Zig. Callwake has no parser or type checker of its own.
+- **Not every server can do everything.** PowerShell and Elixir cannot be renamed, and for Ruby without Sorbet, PowerShell and Bash, nobody checks types. Callwake says so instead of guessing.
 - **The first call is cold.** It loads the project: 3.52 s on FastAPI and 13.38 s on ripgrep with 0.7.0 on Windows 11 ([one run each](docs/BENCHMARKS.md#command-line-unchanged-files)). `rust-analyzer` took about 1.5 GB of memory for ripgrep, measured with 0.1.0. Up to six language servers stay warm (`CALLWAKE_MAX_SERVERS`), and idle ones exit after 15 minutes (`CALLWAKE_IDLE_TIMEOUT_SECS`).
 - **A file is not the project.** `check` on a file says nothing about the files that use it. Use `--dependents`, check a directory, or run the project's own checker and tests before you finish.
 - **Dependents are found by their imports.** Code that is reached in another way, such as through reflection or a name in a configuration file, is not among them.

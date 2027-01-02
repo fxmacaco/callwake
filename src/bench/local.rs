@@ -20,7 +20,7 @@ use crate::tools::ToolBackend;
 const WARM_ITERATIONS: usize = 3;
 
 /// Detected project metadata used by `callwake bench`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct DetectedRepo {
     pub root: PathBuf,
     pub language: Language,
@@ -216,7 +216,8 @@ pub fn format_bench_table(report: &BenchReport) -> String {
     };
     let warm_val = match (report.lsp_available, report.warm_callwake_ms) {
         (true, Some(ms)) => format!("{ms:.1} ms"),
-        (true, None) => "N/A (no target file)".to_string(),
+        (true, None) if report.target_file.is_none() => "N/A (no target file)".to_string(),
+        (true, None) => "N/A (the check is not complete)".to_string(),
         (false, _) => "N/A (not installed)".to_string(),
     };
 
@@ -302,7 +303,15 @@ pub fn detect_repo(cwd: &Path) -> Option<DetectedRepo> {
         ("pyproject.toml", Language::Python),
         ("pyrightconfig.json", Language::Python),
         ("go.mod", Language::Go),
+        ("pubspec.yaml", Language::Dart),
+        ("composer.json", Language::Php),
+        ("mix.exs", Language::Elixir),
+        ("Package.swift", Language::Swift),
+        ("build.zig", Language::Zig),
+        ("build.sbt", Language::Scala),
+        (".luarc.json", Language::Lua),
         ("package.json", Language::TypeScript),
+        ("Gemfile", Language::Ruby),
     ];
 
     for ancestor in cwd.ancestors() {
@@ -328,8 +337,9 @@ fn find_file_for_language(root: &Path, lang: Language) -> Option<PathBuf> {
         Language::JavaScript => &["src/index.js", "index.js"],
         Language::Python => &["src/main.py", "main.py", "app.py"],
         Language::Go => &["main.go", "cmd/main.go"],
-        Language::Java | Language::Kotlin | Language::CSharp => &[],
         Language::C | Language::Cpp => &["src/main.cpp", "src/main.c", "main.cpp", "main.c"],
+        Language::Zig => &["src/root.zig", "src/main.zig"],
+        _ => &[],
     };
 
     for rel in candidates {
@@ -395,10 +405,9 @@ fn default_cold_checker_label(lang: Language) -> &'static str {
         Language::TypeScript | Language::JavaScript => "tsc --noEmit",
         Language::Python => "pyright",
         Language::Go => "go vet ./...",
+        Language::Dart => "dart analyze",
         // Building a project takes a command of its own.
-        Language::Java | Language::Kotlin | Language::CSharp | Language::C | Language::Cpp => {
-            "the build"
-        }
+        _ => "the build",
     }
 }
 
@@ -412,7 +421,8 @@ fn detect_cold_checker(
         Language::TypeScript | Language::JavaScript => &[("tsc", &["--noEmit"])],
         Language::Python => &[("basedpyright", &[]), ("pyright", &[])],
         Language::Go => &[("go", &["vet", "./..."])],
-        Language::Java | Language::Kotlin | Language::CSharp | Language::C | Language::Cpp => &[],
+        Language::Dart => &[("dart", &["analyze"])],
+        _ => &[],
     };
     let search = SearchPath::from_env(None);
     candidates.iter().find_map(|(name, args)| {
@@ -566,6 +576,18 @@ mod tests {
             mcp_schema_chars: 1050,
             mcp_schema_tokens_est: 263,
         };
+
+        let without_answer = BenchReport {
+            lsp_available: true,
+            target_file: report.target_file.clone(),
+            ..report.clone()
+        };
+        assert!(format_bench_table(&without_answer).contains("N/A (the check is not complete)"));
+        let without_file = BenchReport {
+            target_file: None,
+            ..without_answer
+        };
+        assert!(format_bench_table(&without_file).contains("N/A (no target file)"));
 
         let table = format_bench_table(&report);
         assert!(table.contains("CLI check (pyright)"));

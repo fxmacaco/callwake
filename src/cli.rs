@@ -17,6 +17,7 @@ use crate::daemon::registry::{
     preset_by_id, resolve_in_path, tools_in_use, GlobalConfig, ServerDetection, ServerPreset,
     ToolInUse,
 };
+use crate::daemon::root::Language;
 use crate::daemon::server::{run_foreground_daemon, DaemonConfig};
 use crate::error::Result;
 use crate::install::{
@@ -54,6 +55,7 @@ use crate::tools::review::{execute_review, format_review_text, DEFAULT_BASE};
 use crate::tools::several::{
     context_of_all, find_all, outline_all, split_list, split_paths, Answers,
 };
+use crate::tools::sources::latest_source_files;
 use crate::tools::undo::{execute_undo, format_undo_text};
 use crate::tools::unused::{execute_unused, format_unused_text};
 use crate::tools::{ToolBackend, INDEXING_WARNING};
@@ -151,7 +153,7 @@ pub enum Commands {
     /// Install the language servers that the projects in a directory need, and set up all clients.
     Setup(SetupArgs),
 
-    /// Configure Tier-1 MCP clients with lossless edits, backups, and optional rules.
+    /// Add callwake to MCP clients with lossless edits, backups, and optional rules.
     Install(InstallArgs),
 
     /// View or reset local zero-telemetry time and token savings statistics.
@@ -160,7 +162,7 @@ pub enum Commands {
     /// Serve the embedded 127.0.0.1 local web dashboard.
     Ui(UiArgs),
 
-    /// Update callwake to the latest release, verified with SHA-256.
+    /// Update callwake to the latest release, after checking where it was built.
     Update(UpdateArgs),
 }
 
@@ -522,6 +524,11 @@ pub enum ClientArg {
     Codex,
     Claude,
     Antigravity,
+    Gemini,
+    Cursor,
+    /// VS Code and the Copilot CLI.
+    #[value(name = "vscode")]
+    VsCode,
     All,
 }
 
@@ -545,7 +552,7 @@ pub struct SetupArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Add the directory to trusted_workspaces, which projects in Java, Kotlin and C# need.
+    /// Add the directory to trusted_workspaces, which servers that run the build of a project need, such as those for Java, C# and Swift.
     #[arg(long)]
     pub trust: bool,
 
@@ -560,7 +567,7 @@ pub struct SetupArgs {
 
 #[derive(Debug, Args)]
 pub struct InstallArgs {
-    /// Target MCP client to configure (codex, claude, antigravity, or all).
+    /// Target MCP client to configure. Without this, those that are found on this computer.
     #[arg(long, value_enum)]
     pub client: Option<ClientArg>,
 
@@ -863,8 +870,17 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
     }
 
     println!("\nLanguage Servers:");
+    let here = languages_here(&cwd);
+    let is_here = |language: &str| here.contains(&language);
+    let is_covered = |language: &String| {
+        let mut installed = report.servers.iter().filter(|srv| srv.installed);
+        installed.any(|srv| srv.languages.contains(language))
+    };
+    let mut others = Vec::new();
     for srv in &report.servers {
         let langs = srv.languages.join(",");
+        let mut needed = srv.languages.iter().filter(|language| is_here(language));
+        let is_needed = needed.any(|language| !is_covered(language));
         if let Some(path) = &srv.resolved_path {
             println!(
                 "  [OK]      {:<28} ({:<21}) -> {} [{}]",
@@ -873,6 +889,8 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
                 display_path(path),
                 srv.source.map_or("unknown", |source| source.label())
             );
+        } else if !is_needed {
+            others.push(format!("{} ({langs})", srv.preset_id));
         } else {
             println!(
                 "  [MISSING] {:<28} ({:<21}) -> {} not found; install: {}",
@@ -894,26 +912,32 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
         }
     }
 
+    if !others.is_empty() {
+        println!(
+            "  Not installed, and not needed here: {}",
+            others.join(", ")
+        );
+    }
+
     println!("\nRuns for files in {}:", display_path(&cwd));
-    for tool in &report.in_use {
+    let in_use = report.in_use.iter();
+    for tool in in_use.filter(|tool| tool.path.is_some() || is_here(tool.language)) {
         let what = match (&tool.path, tool.source, &tool.problem) {
-            (Some(path), Some(source), _) => {
+            (Some(path), Some(source), problem) => {
+                let problem = problem.as_ref().map(|problem| format!("; {problem}"));
                 format!(
-                    "{} -> {} [{}]",
+                    "{} -> {} [{}]{}",
                     tool.name,
                     display_path(path),
-                    source.label()
+                    source.label(),
+                    problem.unwrap_or_default()
                 )
             }
             (_, _, problem) => {
                 format!("{}: {}", tool.name, problem.as_deref().unwrap_or("unknown"))
             }
         };
-        let purpose = if tool.name == "cargo" {
-            ", for check"
-        } else {
-            ""
-        };
+        let purpose = if tool.is_checker { ", for check" } else { "" };
         println!("  {:<10} {what}{purpose}", tool.language);
     }
 
@@ -924,6 +948,17 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Returns the names of the languages of the files in `dir`, both those for users and those in the
+/// configuration.
+fn languages_here(dir: &Path) -> Vec<&'static str> {
+    let languages = latest_source_files(dir)
+        .into_iter()
+        .filter_map(|file| Some(Language::from_path(&file).ok()?.session_language()));
+    languages
+        .flat_map(|language| [language.display_name(), language.config_key()])
+        .collect()
 }
 
 /// Tells whether clients that start `callwake` by its name get `this` binary.
@@ -1381,6 +1416,9 @@ fn handle_install(args: InstallArgs) -> Result<()> {
         Some(ClientArg::Codex) => vec![ClientTarget::Codex],
         Some(ClientArg::Claude) => vec![ClientTarget::Claude],
         Some(ClientArg::Antigravity) => vec![ClientTarget::Antigravity],
+        Some(ClientArg::Gemini) => vec![ClientTarget::Gemini],
+        Some(ClientArg::Cursor) => vec![ClientTarget::Cursor],
+        Some(ClientArg::VsCode) => vec![ClientTarget::VsCode],
         Some(ClientArg::All) => ClientTarget::ALL.to_vec(),
         None => {
             let home = resolve_home_dir(args.home.as_deref())?;

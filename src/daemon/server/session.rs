@@ -14,6 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::{lock, DaemonState};
 use crate::daemon::dependencies::Dependencies;
+use crate::daemon::files::read_source_text;
 use crate::daemon::registry::{
     load_repo_config, load_user_config, resolve_server, toolchain_id, SearchPath,
 };
@@ -22,8 +23,8 @@ use crate::daemon::root::{
     WorkspaceKey,
 };
 use crate::daemon::sync::{
-    changed_files, is_relevant, is_tsserver_config, DocumentSyncState, FileChangeType, PendingSync,
-    SyncAction, WatchedFileEvent, WorkspaceWatcher,
+    changed_files, is_overlooked, is_relevant, outdates_server, DocumentSyncState, FileChangeType,
+    PendingSync, SyncAction, WatchedFileEvent, WorkspaceWatcher,
 };
 use crate::environment::ClientEnv;
 use crate::error::{CallwakeError, DaemonError, Result};
@@ -31,6 +32,8 @@ use crate::ipc::IpcRequest;
 use crate::lsp::clangd::KnownOptions;
 use crate::lsp::client::{ClientUse, LspClient};
 use crate::lsp::csharp::{self, Effect};
+use crate::lsp::java;
+use crate::lsp::lua;
 use crate::lsp::python::{self, Sources};
 use crate::lsp::readiness::{QueryScope, ReadinessSignal};
 use crate::lsp::uri::path_to_uri;
@@ -115,7 +118,7 @@ pub(super) struct WorkspaceSession {
     config_changed_at: Mutex<Option<Instant>>,
     /// Set once the server was told about a change that [`Self::is_config_outdated`] is about.
     config_outdated: AtomicBool,
-    /// The Go files that a server was told are gone.
+    /// Files that the server was told are gone, see [`Self::note_returned`].
     gone: Mutex<HashSet<PathBuf>>,
     /// What a server for C and C++ knows about how to compile the files.
     options: Mutex<KnownOptions>,
@@ -166,12 +169,9 @@ impl WorkspaceSession {
         if !self.client.is_alive() {
             return Some("language server exited".to_string());
         }
-        if self
-            .watcher
-            .as_ref()
-            .is_some_and(WorkspaceWatcher::overflowed)
-        {
-            return Some("too many files changed to report them one by one".to_string());
+        let watcher = self.watcher.as_ref();
+        if let Some(reason) = watcher.and_then(WorkspaceWatcher::overflowed) {
+            return Some(reason.to_string());
         }
         if self.is_config_outdated() {
             return Some("the project configuration changed".to_string());
@@ -201,15 +201,23 @@ impl WorkspaceSession {
         if events.is_empty() {
             return Ok(());
         }
+        for event in &events {
+            documents.note_event(&event.path);
+        }
         let language = self.client.language();
         let has_config = events
             .iter()
             .any(|event| event.path.extension().is_some_and(|name| name == "json"));
         if has_config && matches!(language, Language::TypeScript | Language::JavaScript) {
             *lock(&self.config_changed_at) = Some(Instant::now());
-            if events.iter().any(|event| is_tsserver_config(&event.path)) {
-                self.config_outdated.store(true, Ordering::SeqCst);
-            }
+        }
+        let outdates = |event: &WatchedFileEvent| self.outdates(&event.path, event.change_type);
+        if events.iter().any(outdates) {
+            self.config_outdated.store(true, Ordering::SeqCst);
+        }
+        if language == Language::Php {
+            // The next server reads them, after a look at what they would make it run.
+            events.retain(|event| !outdates(event));
         }
         // The event of an edit that was already sent as a document may arrive late.
         let is_edit = events
@@ -230,9 +238,26 @@ impl WorkspaceSession {
                 }
             }
         }
+        if self.client.profile().watches_files {
+            let sources = events.iter().filter(|event| {
+                is_relevant(&event.path, language) && Language::from_path(&event.path).is_ok()
+            });
+            for event in sources {
+                documents.note_unread(event.path.clone());
+            }
+        }
+        for event in &events {
+            if event.change_type == FileChangeType::Changed && is_overlooked(&event.path, language)
+            {
+                documents.note_unread(event.path.clone());
+            }
+        }
         match language {
             Language::Python => self.note_libraries(&events, documents),
-            Language::Go => self.note_returned(&events),
+            Language::Go => self.note_returned(&events, Language::Go),
+            Language::TypeScript | Language::JavaScript | Language::Svelte => {
+                self.note_returned(&events, Language::Svelte);
+            }
             _ => {}
         }
         let has_import = self.client.progress().signal() == ReadinessSignal::WorkspaceImport;
@@ -246,22 +271,40 @@ impl WorkspaceSession {
         let is_build_changed = is_any(|_, is_source| !is_source);
         let is_source_deleted =
             is_any(|event, is_source| is_source && event.change_type == FileChangeType::Deleted);
+        let java_builds = match language {
+            Language::Java => {
+                let changed = events.iter().map(|event| event.path.as_path());
+                java::builds_to_load(changed, self.client.diagnostics_root())
+            }
+            _ => Vec::new(),
+        };
         let changes: Vec<_> = events
             .into_iter()
             .map(|event| (event.uri, event.change_type))
             .collect();
+        let revision = self.client.lock_diagnostics()?.revision();
+        if changes
+            .iter()
+            .any(|(_, change)| *change == FileChangeType::Deleted)
+        {
+            // An open document is the truth about its file, so that a server may take no notice of
+            // what happens to the file. `phpantom` would go on with the classes in it.
+            self.close_deleted(documents, None).await?;
+        }
         self.client.did_change_watched_files(&changes).await?;
+        self.client.update_java_builds(&java_builds).await?;
         if is_build_changed {
             self.client.expect_project_reload();
         }
         if is_source_deleted {
             // `kotlin-lsp` repeats what it found in other files before, until any of them is
             // opened or edited.
-            for (path, _) in documents.other_documents(Path::new("")) {
+            for (path, _) in documents.other_documents(Path::new(""), None) {
                 self.close_document(documents, &path).await?;
             }
         }
         if is_edit {
+            self.client.note_outdated(revision);
             documents.note_edit();
         } else {
             documents.note_change();
@@ -269,15 +312,17 @@ impl WorkspaceSession {
         Ok(())
     }
 
-    /// Notices the Go files among `events` that were gone and are back.
+    /// Notices the files in `language` among `events` that were gone and are back.
     ///
     /// `gopls` looks at a file again some time after it was told that it is gone. If the file is
     /// back by then, `gopls` takes it for one that was there all along, and keeps the errors about
-    /// the missing package, whatever it is told.
-    fn note_returned(&self, events: &[WatchedFileEvent]) {
+    /// the missing package, whatever it is told. The extension of `tsserver` for Svelte goes on with
+    /// what it made of the component before, so that all places in it are wrong. The server for Svelte
+    /// keeps looking for a declaration next to the component that was never there.
+    fn note_returned(&self, events: &[WatchedFileEvent], language: Language) {
         let mut gone = lock(&self.gone);
         for event in events {
-            if !matches!(Language::from_path(&event.path), Ok(Language::Go)) {
+            if !Language::from_path(&event.path).is_ok_and(|own| own == language) {
                 continue;
             }
             if event.change_type == FileChangeType::Deleted {
@@ -375,11 +420,24 @@ impl WorkspaceSession {
         &self,
         documents: &mut DocumentSyncState,
     ) -> Result<()> {
+        if self.client.profile().watches_files {
+            let keeps_closed = self.client.language() != Language::Lua;
+            self.show_unread_files(documents, keeps_closed).await?;
+            if !keeps_closed {
+                self.open_unread_files(documents, lua::WATCHER_DELAY)
+                    .await?;
+            }
+            return Ok(());
+        }
         match self.client.language() {
             Language::CSharp => return self.open_unread_files(documents, DISK_READ_DELAY).await,
             Language::Python => {
                 let delay = python::LIBRARY_DELAY;
                 return self.open_unread_files(documents, delay).await;
+            }
+            // They never read these from the disk, see [`is_overlooked`].
+            Language::Go | Language::Java | Language::Kotlin => {
+                return self.open_unread_files(documents, Duration::MAX).await;
             }
             _ => {}
         }
@@ -395,6 +453,29 @@ impl WorkspaceSession {
         Ok(())
     }
 
+    /// Opens changed files for a moment. What was in an open document counts at once for a server
+    /// that otherwise finds out about changes on its own, some time after they were made. With
+    /// `keeps_closed`, that includes files that it has not found before. Otherwise, only those that
+    /// are gone are opened.
+    async fn show_unread_files(
+        &self,
+        documents: &mut DocumentSyncState,
+        keeps_closed: bool,
+    ) -> Result<()> {
+        let mut unread = documents.unread_files();
+        unread.retain(|path| keeps_closed || !path.is_file());
+        for path in unread {
+            let uri = path_to_uri(&path)?;
+            let language = Language::from_path(&path)?.lsp_language_id(&path);
+            // Nothing is left of a file that is gone.
+            let text = read_source_text(&path).unwrap_or_default();
+            self.client.did_open(&uri, language, 1, &text).await?;
+            self.client.did_close(&uri).await?;
+            documents.note_read(&path);
+        }
+        Ok(())
+    }
+
     /// Opens changed files, because the content of an open document counts at once, unless the
     /// server was told about the last change before `delay` and has read all of them.
     async fn open_unread_files(
@@ -403,17 +484,21 @@ impl WorkspaceSession {
         delay: Duration,
     ) -> Result<()> {
         let told_at = self.client.told_at();
-        let has_read_all = told_at.is_none_or(|at| at.elapsed() >= delay);
+        let mut has_read_all = told_at.is_none_or(|at| at.elapsed() >= delay);
         for path in documents.unread_files() {
             if !has_read_all {
                 let pending = documents.diff_file(&path, Language::from_path(&path)?);
                 if let Ok(pending) = &pending {
                     // The rest stays unread for now, so that no check is complete. Closing another
                     // one would make the server go back to what it has read from the disk.
-                    if !documents.excess_documents(pending).is_empty() {
+                    if documents.excess_documents(pending).is_empty() {
+                        self.open_document(documents, pending).await?;
+                    } else if self.client.language() == Language::Lua {
+                        self.client.await_lua_watcher().await;
+                        has_read_all = true;
+                    } else {
                         break;
                     }
-                    self.open_document(documents, pending).await?;
                 }
             }
             documents.note_read(&path);
@@ -443,24 +528,46 @@ impl WorkspaceSession {
         Ok(())
     }
 
-    /// Returns true if the server may work with an old configuration for as long as it runs. For C#,
-    /// see [`Effect::Restart`]. A server for Python may not notice that a library is there or gone,
-    /// see also [`Self::is_silent_library`], and one for Go that a file is back. For C and C++, see
-    /// [`Self::has_other_options`].
+    /// Returns true if the server may work with an old configuration for as long as it runs, see
+    /// [`outdates_server`]. For C#, see [`Effect::Restart`]. A server for Python may not notice that
+    /// a library is there or gone, see also [`Self::is_silent_library`], and others that a file is
+    /// back, see [`Self::note_returned`]. For C and C++, see [`Self::has_other_options`].
     ///
     /// `tsserver` reads a file that `tsconfig.json` extends before it starts to watch it, and caches what
     /// it read even if projects are loaded again. If both files are written at the same time, it
     /// may keep an unfinished version, and says nothing about options that are missing or wrong.
     pub(super) fn is_config_outdated(&self) -> bool {
-        let language = self.client.language();
-        if !matches!(language, Language::TypeScript | Language::JavaScript) {
-            return self.config_outdated.load(Ordering::SeqCst);
-        }
         let is_pending = |watcher: &WorkspaceWatcher| {
-            let changes = watcher.relevant_changes(language);
-            changes.iter().any(|path| is_tsserver_config(path))
+            let gone = lock(&self.gone);
+            watcher.has_pending(|path, change| {
+                let is_back = change != FileChangeType::Deleted && gone.contains(path);
+                is_back || self.outdates(path, change)
+            })
         };
         self.config_outdated.load(Ordering::SeqCst) || self.watcher.as_ref().is_some_and(is_pending)
+    }
+
+    /// Returns true if only a new server takes notice of the change, see [`outdates_server`].
+    ///
+    /// Some do not get over a build that was broken before: `gopls` repeats an old report once after
+    /// that, and `kotlin-lsp` does not notice at all that its first one is corrected.
+    fn outdates(&self, path: &Path, change: FileChangeType) -> bool {
+        let language = self.client.language();
+        let is_build = || is_relevant(path, language) && Language::from_path(path).is_err();
+        let has_failed = || match language {
+            Language::Go => self.client.progress().load_failure().is_some(),
+            Language::Kotlin => self.client.progress().has_nothing_imported(),
+            _ => false,
+        };
+        let has_old_solution = || {
+            let root = self.client.diagnostics_root();
+            language == Language::CSharp
+                && self.client.progress().signal() != ReadinessSignal::ProjectsLoaded
+                && csharp::outdates_solution(path, change, root)
+        };
+        outdates_server(path, change, language)
+            || (is_build() && has_failed())
+            || has_old_solution()
     }
 
     /// Returns why nothing will ever use the server for `root` again, even without a request.
@@ -530,14 +637,15 @@ impl WorkspaceSession {
             return Some(Vec::new());
         };
         let mut changed = watcher.relevant_changes(self.client.language());
-        if watcher.overflowed() || changed.len() > MAX_COMPARED_FILES {
+        if watcher.overflowed().is_some() || changed.len() > MAX_COMPARED_FILES {
             return None;
         }
         changed.retain(|path| !documents.is_synced(path));
         Some(changed)
     }
 
-    /// Sends `didClose` for `path` and forgets the document and its diagnostics.
+    /// Sends `didClose` for `path` and forgets the document. Also forgets its diagnostics, unless
+    /// the server would not send them again once the document is open again.
     pub(super) async fn close_document(
         &self,
         documents: &mut DocumentSyncState,
@@ -546,29 +654,44 @@ impl WorkspaceSession {
         let uri = path_to_uri(path)?;
         self.client.did_close(&uri).await?;
         documents.forget(path);
+        if !self.client.repeats_reports() && path.is_file() {
+            return Ok(());
+        }
         if let Ok(mut store) = self.client.lock_diagnostics() {
             store.clear_uri(&uri);
         }
         Ok(())
     }
 
-    /// Closes tracked documents that were deleted from disk.
-    pub(super) async fn close_deleted(&self, documents: &mut DocumentSyncState) -> Result<()> {
-        for path in documents.deleted_files() {
+    /// Closes tracked documents that were deleted from disk, except for those that were still there
+    /// after `since`.
+    pub(super) async fn close_deleted(
+        &self,
+        documents: &mut DocumentSyncState,
+        since: Option<Instant>,
+    ) -> Result<()> {
+        for path in documents.deleted_files(since) {
             self.close_document(documents, &path).await?;
             documents.note_edit();
         }
         Ok(())
     }
 
-    /// Sends the new content of open documents other than `requested` that changed on disk.
+    /// Sends the new content of open documents other than `requested` that changed on disk. Does not
+    /// read those again that were read after `since`.
     pub(super) async fn update_other_documents(
         &self,
         documents: &mut DocumentSyncState,
         requested: &Path,
+        since: Option<Instant>,
     ) -> Result<()> {
-        let others = documents.other_documents(requested);
-        for path in run_blocking(move || Ok(changed_files(others))).await? {
+        let read_at = Instant::now();
+        let mut others = documents.other_documents(requested, since);
+        let compared = others.clone();
+        let changed = run_blocking(move || Ok(changed_files(compared))).await?;
+        others.retain(|(path, _)| !changed.contains(path));
+        documents.note_same(&others, read_at);
+        for path in changed {
             let language = Language::from_path(&path)?;
             let Ok(pending) = documents.diff_file(&path, language) else {
                 // Deleted right now or no longer text. The server can read it from disk.
@@ -581,16 +704,19 @@ impl WorkspaceSession {
                 version,
                 replaced_end,
                 text,
-                is_same,
+                cause,
             } = &pending.action
             {
                 let push_baseline = self.client.lock_diagnostics()?.revision();
                 self.client
-                    .did_change(uri, *version, *replaced_end, text, *is_same)
+                    .did_change(uri, *version, *replaced_end, text, *cause)
                     .await?;
                 documents.note_edit();
                 documents.commit(&pending, push_baseline);
                 self.client.did_save(uri, text).await?;
+                if self.client.language() == Language::Svelte {
+                    self.client.show_svelte_change(uri).await?;
+                }
             }
         }
         Ok(())
@@ -691,6 +817,7 @@ impl DaemonState {
             client.allow_more_time();
         }
 
+        let refresh = client.profile().refresh;
         Ok(WorkspaceSession {
             client: Arc::new(client),
             preset_id: resolved.preset_id,
@@ -705,6 +832,7 @@ impl DaemonState {
             options: Mutex::default(),
             documents: AsyncMutex::new(DocumentSyncState::with_max_open(
                 self.config.max_open_documents,
+                refresh,
             )),
         })
     }

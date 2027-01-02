@@ -15,9 +15,9 @@ use tokio::task::spawn_blocking;
 use tokio::time::Instant;
 
 use crate::daemon::files::{read_source_text, read_text_within};
-use crate::daemon::root::Language;
+use crate::daemon::root::{find_manifest, Language};
 use crate::error::Result;
-use crate::lsp::fuzzy::defined_names;
+use crate::lsp::fuzzy::{defined_names, names_in};
 use crate::lsp::masking::{mask_comments, mask_non_code};
 use crate::tools::callers::{is_import, symbols_around, uses_of, Use};
 use crate::tools::check::describe_files;
@@ -245,7 +245,7 @@ fn names(scope: &Path, project: &Path, root: &Path) -> Result<Names> {
             return Vec::new();
         }
         let mut names = defined_names(text, language);
-        names.retain(|(name, _)| !is_entry_point(name));
+        names.retain(|(name, _)| !is_entry_point(name) && !is_called_by_name(name, language));
         names
     };
     let (searched, defined, mut truncated) = if scope.is_file() {
@@ -256,11 +256,7 @@ fn names(scope: &Path, project: &Path, root: &Path) -> Result<Names> {
         let (found, defined) = read_source_files(scope, root, |path, text| define(path, &text));
         (found.files, defined, found.truncated)
     };
-    let known: HashSet<&str> = defined
-        .iter()
-        .flatten()
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let known = Known::new(defined.iter().flatten().map(|(name, _)| name.as_str()));
 
     let look = |path: &Path, text: String| {
         let Ok(language) = Language::from_path(path) else {
@@ -296,8 +292,7 @@ fn names(scope: &Path, project: &Path, root: &Path) -> Result<Names> {
         if matches!(extension, Some("md" | "mdx" | "rst" | "txt")) {
             return BTreeSet::new();
         }
-        let found = words(&text).filter(|word| known.contains(word));
-        found.map(str::to_string).collect()
+        known.mentioned_in(&text)
     });
     let configured: BTreeSet<String> = others.into_iter().flatten().collect();
 
@@ -335,23 +330,24 @@ struct FileNames {
 }
 
 impl FileNames {
-    fn of(text: &str, language: Language, known: &HashSet<&str>) -> Self {
+    fn of(text: &str, language: Language, known: &Known) -> Self {
         let mut found = Self::default();
         let code = mask_non_code(text, language);
         for (line, number) in code.lines().zip(1..) {
-            for word in words(line).filter(|word| known.contains(word)) {
-                found.places.push((word.to_string(), number));
+            for (_, word) in names_in(line, language) {
+                let meant = known.meant_by(word, language).into_iter();
+                let places = meant.map(|name| (name.to_string(), number));
+                found.places.extend(places);
             }
         }
         let definitions = defined_names(text, language).into_iter();
         found.definitions = definitions
-            .filter(|(name, _)| known.contains(name.as_str()))
+            .filter(|(name, _)| known.exact.contains(name.as_str()))
             .map(|(name, line)| (name, line + 1))
             .collect();
         let with_strings = mask_comments(text, language);
         for ((line, code), number) in with_strings.lines().zip(code.lines()).zip(1..) {
-            let mut at = 0;
-            for word in line.split(|c| !is_word_char(c)) {
+            for (at, word) in names_in(line, language) {
                 let end = at + word.len();
                 let is_code = code.get(at..end) == Some(word);
                 // `'total'`, `"shop.total"` and `"total(1)"`, but not a word in a sentence.
@@ -366,29 +362,131 @@ impl FileNames {
                     Language::Kotlin => line[..at].ends_with('$'),
                     _ => false,
                 };
-                if !is_code && known.contains(word) {
+                if is_code {
+                    continue;
+                }
+                for name in known.meant_by(word, language) {
                     if is_argument {
-                        found.places.push((word.to_string(), number));
+                        found.places.push((name.to_string(), number));
                     } else if starts && ends {
-                        found.strings.insert(word.to_string());
+                        found.strings.insert(name.to_string());
                     }
                 }
-                at = end + line[end..].chars().next().map_or(0, char::len_utf8);
             }
         }
         found
     }
 }
 
-fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c| !is_word_char(c))
-        .filter(|word| !word.is_empty())
+/// The names that are looked for.
+struct Known<'a> {
+    exact: HashSet<&'a str>,
+    /// By their spelling in small letters.
+    small: HashMap<String, Vec<&'a str>>,
+}
+
+impl<'a> Known<'a> {
+    fn new(names: impl Iterator<Item = &'a str>) -> Self {
+        let exact: HashSet<&str> = names.collect();
+        let mut small: HashMap<String, Vec<&str>> = HashMap::new();
+        for name in &exact {
+            small.entry(name.to_lowercase()).or_default().push(name);
+        }
+        Self { exact, small }
+    }
+
+    /// Returns those that `word` may stand for in `language`.
+    fn meant_by(&self, word: &str, language: Language) -> Vec<&'a str> {
+        // `total-tax` may also be a calculation, and `a?1:2` a question.
+        let has_parts = !word.chars().all(is_word_char);
+        let parts = word.split(|c| !is_word_char(c)).filter(|_| has_parts);
+        let mut meant = Vec::new();
+        for word in [word].into_iter().chain(parts) {
+            if matches!(language, Language::Php | Language::PowerShell) {
+                meant.extend(self.small.get(&word.to_lowercase()).into_iter().flatten());
+            } else {
+                meant.extend(self.exact.get(word));
+            }
+        }
+        meant
+    }
+
+    /// Returns those that `text` mentions, whatever it is.
+    fn mentioned_in(&self, text: &str) -> BTreeSet<String> {
+        let words = text.split(|c| !is_word_char(c));
+        let words = words.filter(|word| self.exact.contains(word));
+        // `Get-Cart` and `empty?`
+        let others = self.exact.iter().copied();
+        let others = others.filter(|name| !name.chars().all(is_word_char) && text.contains(*name));
+        words.chain(others).map(str::to_string).collect()
+    }
 }
 
 /// Tells whether something else than code calls what has this name.
 pub(crate) fn is_entry_point(name: &str) -> bool {
     matches!(name, "main" | "init" | "constructor")
         || (name.starts_with("__") && name.ends_with("__"))
+}
+
+/// Tells whether the language or its common frameworks call what has this name.
+fn is_called_by_name(name: &str, language: Language) -> bool {
+    let names: &[&str] = match language {
+        Language::Php => return name.starts_with("__"),
+        Language::Lua | Language::Luau => return name.starts_with("__"),
+        Language::Svelte | Language::TypeScript | Language::JavaScript => &[
+            // What SvelteKit and Next.js look for in the files of a route.
+            "load",
+            "actions",
+            "prerender",
+            "handle",
+            "handleError",
+            "generateMetadata",
+            "generateStaticParams",
+            "getServerSideProps",
+            "getStaticProps",
+            "getStaticPaths",
+        ],
+        Language::Elixir => &[
+            "start_link",
+            "child_spec",
+            "handle_call",
+            "handle_cast",
+            "handle_info",
+            "handle_event",
+            "handle_params",
+            "terminate",
+            "mount",
+            "render",
+            "changeset",
+            "project",
+            "application",
+        ],
+        // The last one is what `Package.swift` defines.
+        Language::Swift => &["body", "deinit", "hash", "encode", "description", "package"],
+        Language::Zig => &["format", "deinit", "panic", "build"],
+        Language::Scala => &["apply", "unapply", "toString", "equals", "hashCode"],
+        Language::Ruby => &[
+            "initialize",
+            "method_missing",
+            "respond_to_missing?",
+            "to_s",
+            "to_str",
+            "to_h",
+            "to_a",
+            "to_proc",
+            "inspect",
+            "each",
+            "call",
+            "hash",
+            "coerce",
+            "included",
+            "extended",
+            "inherited",
+            "perform",
+        ],
+        _ => &[],
+    };
+    names.contains(&name)
 }
 
 /// Tells whether an attribute, decorator or annotation in the lines of code above and before a name
@@ -421,8 +519,12 @@ fn is_registered(head: &str, language: Language) -> bool {
         "SuppressWarnings",
     ];
     let mark = match language {
-        Language::Rust => "#[",
-        Language::CSharp => "[",
+        Language::Rust | Language::Php => "#[",
+        Language::CSharp | Language::PowerShell => "[",
+        // These start the names of variables of an object, or an operator of the shell.
+        Language::Ruby | Language::Bash | Language::Zig => return false,
+        // `@doc` and `@spec` are about the function, and `@impl` is looked for elsewhere.
+        Language::Elixir => return false,
         _ => "@",
     };
     let marks = head.match_indices(mark).map(|(at, _)| {
@@ -591,11 +693,12 @@ impl Search<'_> {
             let note = "too many things have the same names, name a directory";
             self.summary.notes.push(note.to_string());
         }
+        let started = Instant::now();
         let answers = {
             let (backend, root) = (self.backend, self.root);
             let ask = |index: usize| {
                 let (name, (file, line)) = places[index];
-                uses_of(backend, &names.files[file], name, Some(line), root)
+                uses_of(backend, &names.files[file], name, Some(line), root, started)
             };
             ask_for_all(places.len(), self.deadline, ask).await
         };
@@ -767,8 +870,11 @@ impl Definition<'_> {
                     && !matches!(bases.trim(), "" | "object")
             }
             Language::Rust | Language::Go => false,
-            Language::C | Language::Cpp => head.replace("::", "").contains(':'),
-            _ => contains_word(head, "extends") || contains_word(head, "implements"),
+            Language::C | Language::Cpp | Language::Swift => head.replace("::", "").contains(':'),
+            Language::Ruby => head.lines().next().is_some_and(|line| line.contains('<')),
+            _ => ["extends", "implements", "with"]
+                .iter()
+                .any(|word| contains_word(head, word)),
         }
     }
 }
@@ -796,15 +902,22 @@ impl<'a> Public<'a> {
                 .is_some_and(|line| line.trim_start().starts_with(word))
         };
         let is_marked = match language {
-            Language::TypeScript | Language::JavaScript => starts_with("export "),
-            Language::Rust => starts_with("pub "),
+            _ if language.is_script() => starts_with("export "),
+            Language::Rust | Language::Zig => starts_with("pub "),
             Language::Go => name.starts_with(char::is_uppercase),
             Language::Java | Language::CSharp => {
                 starts_with("public ") || starts_with("protected ")
             }
+            Language::Swift => starts_with("public ") || starts_with("open "),
+            Language::Elixir => !["defp ", "defmacrop "].iter().any(|word| starts_with(word)),
+            Language::Dart => !name.starts_with('_'),
+            Language::Lua | Language::Luau => !starts_with("local "),
             // Everything is public that does not say otherwise.
-            Language::Kotlin => !starts_with("private ") && !starts_with("internal "),
-            Language::Python | Language::C | Language::Cpp => false,
+            Language::Kotlin | Language::Php | Language::Scala => {
+                !starts_with("private ") && !starts_with("internal ")
+            }
+            Language::Ruby | Language::PowerShell => true,
+            _ => false,
         };
         is_marked && self.is_for_others(file, language)
     }
@@ -820,7 +933,7 @@ impl<'a> Public<'a> {
             Language::Rust => dirs
                 .find(|dir| dir.join("Cargo.toml").is_file())
                 .is_some_and(|package| package.join("src/lib.rs").is_file()),
-            Language::TypeScript | Language::JavaScript => {
+            _ if language.is_script() => {
                 let manifest = dirs.find_map(|dir| {
                     let text = read_text_within(root, &dir.join("package.json")).ok()?;
                     serde_json::from_str::<Value>(&text).ok()
@@ -836,6 +949,41 @@ impl<'a> Public<'a> {
                 let text = read_text_within(root, file).unwrap_or_default();
                 let is_internal = dir.components().any(|part| part.as_os_str() == "internal");
                 !is_internal && !text.lines().any(|line| line.trim_end() == "package main")
+            }
+            Language::Dart => {
+                let package = dirs.find(|dir| dir.join("pubspec.yaml").is_file());
+                let path = package.and_then(|package| file.strip_prefix(package).ok());
+                let manifest = package
+                    .and_then(|package| read_text_within(root, &package.join("pubspec.yaml")).ok());
+                let is_private = |line: &str| {
+                    let value = line.strip_prefix("publish_to:").unwrap_or_default();
+                    value.trim().trim_matches(['"', '\'']) == "none"
+                };
+                path.is_some_and(|path| path.starts_with("lib") && !path.starts_with("lib/src"))
+                    && !manifest.unwrap_or_default().lines().any(is_private)
+            }
+            Language::Php => {
+                let manifest = dirs.find_map(|dir| {
+                    let text = read_text_within(root, &dir.join("composer.json")).ok()?;
+                    serde_json::from_str::<Value>(&text).ok()
+                });
+                manifest.is_some_and(|manifest| {
+                    manifest["name"].is_string()
+                        && matches!(manifest["type"].as_str(), None | Some("library"))
+                })
+            }
+            Language::Elixir => dirs
+                .find_map(|dir| read_text_within(root, &dir.join("mix.exs")).ok())
+                .is_some_and(|manifest| manifest.contains("package:")),
+            Language::Lua | Language::Luau | Language::Ruby | Language::PowerShell => {
+                // What tells the package manager about it.
+                let names = match language {
+                    Language::Ruby => "*.gemspec",
+                    Language::PowerShell => "*.psd1",
+                    Language::Luau => "wally.toml",
+                    _ => "*.rockspec",
+                };
+                dirs.any(|dir| find_manifest(dir, names).is_some())
             }
             _ => true,
         };
@@ -946,6 +1094,44 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::tools::outline::Word;
+
+    #[test]
+    fn names_are_spelled_like_their_language_wants_it() {
+        for (language, name, text, lines) in [
+            (
+                Language::PowerShell,
+                "Add-Tax",
+                "add-tax 1\nAdd-Taxes\n$a = Add-Tax",
+                vec![1, 3],
+            ),
+            (Language::PowerShell, "total", "$Total-1\n$totals", vec![1]),
+            (Language::Bash, "add-tax", "add-tax 1\nadd_tax", vec![1]),
+            (Language::Bash, "total", "echo $((total-tax))", vec![1]),
+            (Language::Php, "addTax", "<?php\nAddTax(1);", vec![2]),
+            (Language::Ruby, "empty?", "cart.empty?\ncart.empty", vec![1]),
+            (Language::Elixir, "empty", "empty(1)\nempty?(1)", vec![1, 2]),
+            (
+                Language::JavaScript,
+                "addTax",
+                "addtax(1)\naddTax(1)",
+                vec![2],
+            ),
+        ] {
+            let found = FileNames::of(text, language, &Known::new([name].into_iter()));
+            let places: Vec<u32> = found.places.iter().map(|(_, line)| *line).collect();
+            assert_eq!(places, lines, "{language:?} {name}");
+        }
+        let exported = "Export-ModuleMember -Function 'Add-Tax'";
+        let known = Known::new(["Add-Tax", "Tax", "Cart"].into_iter());
+        let found = FileNames::of(exported, Language::PowerShell, &known);
+        assert!(found.strings.contains("Add-Tax"));
+        let mentioned = known.mentioned_in("run: Add-Tax");
+        assert_eq!(
+            mentioned.into_iter().collect::<Vec<_>>(),
+            ["Add-Tax", "Tax"]
+        );
+    }
 
     #[test]
     fn names_in_strings_and_configuration_are_left_out() {
@@ -982,7 +1168,7 @@ mod tests {
 
     #[test]
     fn strings_can_contain_code() {
-        let known = HashSet::from(["total", "tax", "a"]);
+        let known = Known::new(["total", "tax", "a"].into_iter());
         let text = "f(\"{total} {tax:?} tax\", \"a b\", a);";
         let found = FileNames::of(text, Language::Rust, &known);
         let places: Vec<&str> = found.places.iter().map(|(name, _)| name.as_str()).collect();
@@ -1062,6 +1248,7 @@ mod tests {
     #[test]
     fn base_classes_may_lead_to_calls() {
         let child = |name: &str| OutlineSymbol {
+            word: Word::of(name, "method", Language::Python),
             name: name.to_string(),
             kind: "method".to_string(),
             detail: None,
@@ -1072,6 +1259,7 @@ mod tests {
         };
         let is_inherited = |text: &str, language| {
             let class = OutlineSymbol {
+                word: Word::of("A", "class", language),
                 name: "A".to_string(),
                 kind: "class".to_string(),
                 start_line: 1,

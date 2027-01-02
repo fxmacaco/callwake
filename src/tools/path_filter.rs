@@ -1,6 +1,10 @@
 //! Path patterns of the `path_filter` and `exclude` options, and the split between production
 //! code and everything written around it.
 
+use std::path::Path;
+
+use crate::daemon::root::Language;
+
 /// Directories holding code that supports the production code of a project.
 const SECONDARY_DIRS: &[&str] = &[
     "docs",
@@ -43,9 +47,25 @@ pub(crate) fn is_test_file(name: &str) -> bool {
     let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
     match extension {
         "py" | "pyi" => stem == "conftest" || stem.starts_with("test_") || stem.ends_with("_test"),
-        "go" => stem.ends_with("_test"),
+        "go" | "dart" | "ex" | "exs" => stem.ends_with("_test"),
         "rs" => stem == "tests",
-        _ => stem.ends_with(".test") || stem.ends_with(".spec"),
+        "lua" | "rb" | "sh" | "bash" => {
+            let ends = ["_test", ".test", "_spec"];
+            stem.starts_with("test_") || ends.iter().any(|end| stem.ends_with(end))
+        }
+        "ps1" => stem.ends_with(".tests"),
+        _ => {
+            let language = Language::from_path(Path::new(name)).ok();
+            let ends = ["_test", "_tests", "_unittest", "_spec"];
+            let is_free = matches!(
+                language,
+                Some(Language::C | Language::Cpp | Language::Custom(_))
+            );
+            stem.ends_with(".test")
+                || stem.ends_with(".spec")
+                || (is_free
+                    && (stem.starts_with("test_") || ends.iter().any(|end| stem.ends_with(end))))
+        }
     }
 }
 
@@ -194,6 +214,8 @@ mod tests {
             // Only whole directory names count.
             "src/attestation/latest.ts",
             "src/spec.ts",
+            "src/latest.c",
+            "src/price_test.ts",
             "main.go",
         ] {
             assert!(is_production_path(path), "{path}");
@@ -217,6 +239,9 @@ mod tests {
             "app/conftest.py",
             "pkg/server_test.go",
             "src/parser/tests.rs",
+            "src/money_test.cc",
+            "src/money_unittest.cpp",
+            "src/test_money.c",
         ] {
             assert!(!is_production_path(path), "{path}");
         }

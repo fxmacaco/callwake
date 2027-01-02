@@ -1,6 +1,6 @@
 //! RPC dispatch and the handlers behind each daemon method.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -11,32 +11,37 @@ use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use super::compile::CompilerQuery;
+use super::compile::{is_compiled, CompilerQuery};
 use super::documents::SyncedDocument;
 use super::lifecycle::measure_memory;
 use super::pool::retire_sessions;
+use super::programs::Question;
 use super::session::{run_blocking, ClientContext, SessionLease, WorkspaceSession};
 use super::{lock, DaemonState, MAX_REQUEST_LIMIT, REQUEST_TIMEOUT_ENV_VAR};
 use crate::daemon::root::{
     confine_path_to_workspace, is_file_on_disk, is_path_within_root, Language,
 };
-use crate::daemon::sync::ContentId;
+use crate::daemon::sync::{ContentId, FileChangeType};
 use crate::error::{CallwakeError, DaemonError, Result};
 use crate::ipc::{
     ipc_endpoint_display, measure_rss_bytes, IpcRequest, IpcResponse, DAEMON_ERROR_CODE,
     DAEMON_STOPPING_CODE, PING_METHOD,
 };
-use crate::lsp::clangd::has_compile_commands;
+use crate::lsp::clangd::{self, has_compile_commands};
 use crate::lsp::client::LspClient;
 use crate::lsp::diagnostics::{
-    DiagnosticsStore, DiagnosticsSummary, QueryTarget, MAX_DIAGNOSTICS_CAP,
+    DiagnosticsStore, DiagnosticsSummary, QueryTarget, UncoveredFiles, MAX_DIAGNOSTICS_CAP,
 };
 use crate::lsp::fuzzy::{is_mentioned, resolve_symbol, ResolvedSymbol};
 use crate::lsp::readiness::{LoadedAnswer, QueryScope, ReadinessSignal};
 use crate::lsp::settle::DiagnosticsTarget;
-use crate::lsp::uri::{display_path, path_str_to_uri, uri_to_path};
+use crate::lsp::sorbet;
+use crate::lsp::uri::{display_path, path_str_to_uri, path_to_uri, uri_to_path};
 use crate::lsp::verdict::Verdict;
+use crate::lsp::{dart, javascript, python, switches};
 use crate::tools::dependents::project_dir;
+use crate::tools::edits::describe_list;
+use crate::tools::format_path_display;
 use crate::tools::rename::contains_word;
 use crate::tools::sources::read_source_files;
 
@@ -45,6 +50,9 @@ const SYMBOL_LOOKUP_LIMIT: Duration = Duration::from_secs(3);
 
 /// Time for the file watcher to notice changes made just before a request.
 const WATCHER_DELAY: Duration = Duration::from_millis(20);
+
+/// Time for the server to take note of directories that were made for a file that is to be moved.
+const NEW_DIRS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Time for `clangd` to begin with the files of a project after it was asked about the first one.
 const INDEX_START_LIMIT: Duration = Duration::from_secs(1);
@@ -87,6 +95,23 @@ impl Drop for HangWatch {
     fn drop(&mut self) {
         if let Some((client, asked_at)) = lock(&self.0).take() {
             client.suspect(asked_at);
+        }
+    }
+}
+
+/// Files that may use a symbol, see [`DaemonState::open_uses`].
+struct Users {
+    opened: Vec<String>,
+    /// There are not too many of them, and the server has read them in time.
+    are_all: bool,
+}
+
+impl Default for Users {
+    /// For servers that know all files.
+    fn default() -> Self {
+        Self {
+            opened: Vec::new(),
+            are_all: true,
         }
     }
 }
@@ -239,7 +264,8 @@ impl DaemonState {
         let client = ClientContext::of(req);
         tokio::spawn(async move {
             let warm = async {
-                if Language::from_path(&file)? == Language::Rust {
+                // These keep what they have compiled.
+                if matches!(Language::from_path(&file)?, Language::Rust | Language::Zig) {
                     let located = state.locate_file(file.clone(), workspace_root.clone());
                     let (file, project) = located.await?;
                     let query = CompilerQuery {
@@ -254,7 +280,7 @@ impl DaemonState {
                     state.check_compiled(query, &client).await?;
                 }
                 let (session, file) = state.open_session(file, workspace_root, &client).await?;
-                Self::sync_file(session, file).await.map(drop)
+                Self::sync_file(session, file, None).await.map(drop)
             };
             if let Err(err) = warm.await {
                 // The next request that needs the server reports it.
@@ -276,9 +302,8 @@ impl DaemonState {
         let with_hints = req.params["hints"].as_bool().unwrap_or(true);
         let directory = optional_path_param(&req.params, "directory");
         let is_alone = req.params["alone"].as_bool().unwrap_or(false);
-        if Language::from_path(Path::new(required_str_param(&req.params, "file")?))?
-            == Language::Rust
-        {
+        let language = Language::from_path(Path::new(required_str_param(&req.params, "file")?))?;
+        if is_compiled(language) {
             let (file, workspace_root) = requested_file(req)?;
             let (file, project) = self.locate_file(file, workspace_root.clone()).await?;
             let files = if workspace_wide {
@@ -332,6 +357,7 @@ impl DaemonState {
             };
             let wait = self.config.wait_limits.for_diagnostics(client.language());
             let verdict = client.settle_diagnostics(&target, &wait).await?;
+            let refreshes = client.diagnostic_refreshes();
             let query = match &directory {
                 Some(directory) => QueryTarget::Directory(directory),
                 None if workspace_wide => QueryTarget::Workspace,
@@ -339,16 +365,49 @@ impl DaemonState {
             };
             let mut summary = summarize(
                 &*client.lock_diagnostics()?,
-                false,
+                None,
                 query,
                 with_hints,
                 verdict,
             );
+            summary.limits = client.profile().limits.map(str::to_string);
+            let left_out = [dart::NOT_ANALYZED, python::IGNORED];
+            let reason = summary.reason.clone();
+            summary.excluded = reason.filter(|reason| left_out.contains(&reason.as_str()));
+            if client.progress().signal() == ReadinessSignal::Fence {
+                self.add_gaps_of_sorbet(req, &document, &mut summary)
+                    .await?;
+            }
+            let is_clean = summary.is_complete() && !summary.has_errors();
+            if is_clean && summary.limits.is_none() {
+                let (files, root) = (requested_files(req, &document), requested_file(req)?.1);
+                let is_script = client.language().is_script();
+                let find = move || {
+                    let javascript = is_script.then(|| javascript::limits(&files, &root));
+                    let limits = javascript.flatten();
+                    Ok(limits.or_else(|| switches::limits(&files, &root)))
+                };
+                summary.limits = run_blocking(find).await?;
+            }
+            if client.language() == Language::Lua && summary.is_complete() {
+                client.check_lua_modules(uri, &mut summary).await?;
+            }
+            if client.language() == Language::Go && summary.is_complete() {
+                let is_settled = client.check_go_packages(uri, &mut summary).await?;
+                if !is_settled && attempt < MAX_CHECK_ATTEMPTS {
+                    continue;
+                }
+            }
 
             if summary.is_complete() {
                 // Looks for edits after reading the diagnostics, so that none in between is missed.
                 let changed = has_changed(&document, &mut known_changes).await;
-                if changed && attempt < MAX_CHECK_ATTEMPTS && started.elapsed() < wait.cold_start {
+                // The server has just said that its answer was not the last one.
+                let is_outdated = client.diagnostic_refreshes() != refreshes;
+                if (changed || is_outdated)
+                    && attempt < MAX_CHECK_ATTEMPTS
+                    && started.elapsed() < wait.cold_start
+                {
                     continue;
                 }
                 if changed {
@@ -360,6 +419,11 @@ impl DaemonState {
                 }
             }
             if !summary.is_complete() {
+                // What is missing may be about a build that was corrected just now.
+                let in_time = started.elapsed() < wait.cold_start;
+                if session.is_config_outdated() && attempt < MAX_CHECK_ATTEMPTS && in_time {
+                    continue;
+                }
                 client.suspect(started);
             }
             return Ok(serde_json::to_value(summary)?);
@@ -374,9 +438,10 @@ impl DaemonState {
         let mut document = self.sync_requested_file(req, watch).await?;
         let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
 
-        let has_all_uses = self.open_uses(req, &document, symbol).await?;
-        let SyncedDocument { session, uri, .. } = document;
-        let client = &session.client;
+        let users = self.open_uses(req, &document, symbol).await?;
+        let mut gap = self.unknown_uses(req, &document, symbol).await?;
+        let uri = document.uri.clone();
+        let client = &document.session.client;
         let mut answer = client
             .answer_when_loaded(QueryScope::Project, self.cold_start(client), || async {
                 let found = requested.locate(client, &uri).await?;
@@ -384,8 +449,49 @@ impl DaemonState {
                 Ok(json!({ "found": found_json(&found), "references": references? }))
             })
             .await?;
-        answer.indexing |= !has_all_uses;
-        requested.respond(&uri, answer, &["references"])
+        answer.indexing |= !users.are_all || client.lacks_package(&uri).await?;
+        if gap.is_none() {
+            let (known, root) = (&answer.value["references"], requested_file(req)?.1);
+            let reports = client.lock_diagnostics()?;
+            gap = clangd::hidden_uses(&reports, &users.opened, known, &root);
+        }
+        let question = Question::References;
+        let others = self.ask_other_programs(req, &document, symbol, question, &mut answer);
+        if !others.await? {
+            gap = Some("not all files that mention this name could be looked at".to_string());
+        }
+        if client.progress().signal() == ReadinessSignal::Fence {
+            let found = answer.value["found"]["name"].as_str().unwrap_or(symbol);
+            let found = found.to_string();
+            let known = sorbet::known_places(&answer.value["references"]);
+            gap = unchecked_by_sorbet(req, found, known).await?;
+        }
+        let mut response = requested.respond(&uri, answer, &["references"])?;
+        response["gap"] = json!(gap);
+        Ok(response)
+    }
+
+    /// Adds to `summary` what Sorbet does not look at without saying so.
+    async fn add_gaps_of_sorbet(
+        &self,
+        req: &IpcRequest,
+        document: &SyncedDocument,
+        summary: &mut DiagnosticsSummary,
+    ) -> Result<()> {
+        let whole_project = req.params["workspace_wide"].as_bool().unwrap_or(false);
+        let files = requested_files(req, document);
+        let (_, root) = requested_file(req)?;
+        let count = files.len();
+        let gaps = run_blocking(move || Ok(sorbet::Gaps::of(&files, &root))).await?;
+        summary.limits = gaps.limits(count);
+        if let Some(first) = gaps.left_out.first().filter(|_| summary.is_complete()) {
+            summary.set_verdict(Verdict::partial(gaps.reason));
+            summary.uncovered = whole_project.then(|| UncoveredFiles {
+                count: gaps.left_out.len(),
+                first: display_path(first),
+            });
+        }
+        Ok(())
     }
 
     /// Returns what has to change to rename a symbol. The client decides whether to do it.
@@ -397,9 +503,12 @@ impl DaemonState {
         let mut document = self.sync_requested_file(req, watch).await?;
         let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
 
-        let has_all_uses = self.open_uses(req, &document, symbol).await?;
-        let SyncedDocument { session, uri, .. } = document;
-        let client = &session.client;
+        if let Some(gap) = self.unknown_uses(req, &document, symbol).await? {
+            return Err(CallwakeError::Refused(gap));
+        }
+        let has_all_uses = self.open_uses(req, &document, symbol).await?.are_all;
+        let uri = document.uri.clone();
+        let client = &document.session.client;
         let mut answer = client
             .answer_when_loaded(QueryScope::Project, self.cold_start(client), || async {
                 let found = requested.locate(client, &uri).await?;
@@ -407,7 +516,11 @@ impl DaemonState {
                 Ok(json!({ "found": found_json(&found), "edit": edit? }))
             })
             .await?;
-        answer.indexing |= !has_all_uses;
+        answer.indexing |= !has_all_uses || client.lacks_package(&uri).await?;
+        let question = Question::Rename(new_name);
+        let others = self.ask_other_programs(req, &document, symbol, question, &mut answer);
+        let has_others = others.await?;
+        answer.indexing |= !has_others;
         requested.respond(&uri, answer, &["edit"])
     }
 
@@ -419,19 +532,32 @@ impl DaemonState {
         // Without a configuration, some servers only know open files.
         let (_, workspace_root) = requested_file(req)?;
         let importers = req.params["importers"].as_array().into_iter().flatten();
+        let since = Some(Instant::now());
         for path in importers.filter_map(Value::as_str) {
             let path = confine_path_to_workspace(Path::new(path), &workspace_root)?;
             let language = document.session.client.language();
             if Language::from_path(&path)?.session_language() == language.session_language() {
-                let sync = tokio::spawn(Self::sync_file(document.session.share(), path));
+                let sync = Self::sync_file(document.session.share(), path, since);
+                let sync = tokio::spawn(sync);
                 sync.await.map_err(DaemonError::BackgroundTask)??;
             }
         }
         let SyncedDocument { session, uri, .. } = document;
         let client = &session.client;
+        let new_dirs = req.params["new_dirs"].as_array().into_iter().flatten();
+        let mut changes = Vec::new();
+        for path in new_dirs.filter_map(Value::as_str) {
+            let path = confine_path_to_workspace(Path::new(path), &workspace_root)?;
+            changes.push((path_to_uri(&path)?, FileChangeType::Created));
+        }
+        client.did_change_watched_files(&changes).await?;
         let answer = client
-            .answer_when_loaded(QueryScope::Project, self.cold_start(client), || {
-                client.will_rename_file(&uri, &to)
+            .answer_when_loaded(QueryScope::Project, self.cold_start(client), || async {
+                if !changes.is_empty() {
+                    let deadline = Instant::now() + NEW_DIRS_TIMEOUT;
+                    client.await_marked_changes(deadline).await?;
+                }
+                client.will_rename_file(&uri, &to).await
             })
             .await?;
         Ok(json!({ "edit": answer.value, "indexing": answer.indexing }))
@@ -495,35 +621,41 @@ impl DaemonState {
         Ok(json!({ "choices": answer.value, "indexing": answer.indexing }))
     }
 
-    /// Makes sure that the server knows all files which may use `symbol`. Returns false if there are
-    /// too many of them, or it takes too long.
+    /// Makes sure that the server knows all files which may use `symbol`.
     ///
-    /// Only `clangd` needs that. It looks for uses in the files that `compile_commands.json` lists
-    /// and in open ones, and most projects do not have that list.
+    /// `clangd` needs that. It looks for uses in the files that `compile_commands.json` lists and in
+    /// open ones, and most projects do not have that list. The server for Svelte only looks in open
+    /// components.
     async fn open_uses(
         &self,
         req: &IpcRequest,
         document: &SyncedDocument,
         symbol: &str,
-    ) -> Result<bool> {
+    ) -> Result<Users> {
         let client = &document.session.client;
-        if client.progress().signal() != ReadinessSignal::EveryVersion {
-            return Ok(true);
+        let is_svelte = client.language() == Language::Svelte;
+        if !is_svelte && client.progress().signal() != ReadinessSignal::EveryVersion {
+            return Ok(Users::default());
         }
         let started = Instant::now();
         let (file, symbol) = (document.path.clone(), symbol.to_string());
         let (_, workspace_root) = requested_file(req)?;
         let limit = self.config.max_open_documents.saturating_sub(1);
         let find = move || {
-            if has_compile_commands(&file) {
+            if !is_svelte && has_compile_commands(&file) {
                 return Ok(None);
             }
             // The last part of a qualified name.
             let name = symbol.rsplit([':', '.']).next().unwrap_or(&symbol);
             let project = project_dir(&file, &workspace_root);
             let uses = |path: &Path, text: String| {
-                let is_c = matches!(Language::from_path(path), Ok(Language::C | Language::Cpp));
-                (is_c && path != file && contains_word(&text, name)).then(|| path.to_path_buf())
+                let is_relevant = match Language::from_path(path) {
+                    Ok(Language::C | Language::Cpp) => !is_svelte,
+                    Ok(Language::Svelte) => is_svelte,
+                    _ => false,
+                };
+                let is_user = is_relevant && path != file && contains_word(&text, name);
+                is_user.then(|| path.to_path_buf())
             };
             let (found, uses) = read_source_files(&project, &workspace_root, uses);
             let mut uses: Vec<PathBuf> = uses.into_iter().flatten().collect();
@@ -537,13 +669,21 @@ impl DaemonState {
             while !client.progress().seen_progress() && Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            return Ok(true);
+            return Ok(Users::default());
         };
         let mut opened = Vec::new();
         for path in uses {
             // Goes on if the request is cancelled, like `sync_requested_file`.
-            let sync = tokio::spawn(Self::sync_file(document.session.share(), path));
+            let sync = Self::sync_file(document.session.share(), path, Some(started));
+            let sync = tokio::spawn(sync);
             opened.push(sync.await.map_err(DaemonError::BackgroundTask)??);
+        }
+        let uris = opened.iter().map(|document| document.uri.clone()).collect();
+        if is_svelte {
+            return Ok(Users {
+                opened: uris,
+                are_all: is_complete,
+            });
         }
         let deadline = started + self.cold_start(client);
         for document in &opened {
@@ -556,7 +696,54 @@ impl DaemonState {
             };
             client.settle_clangd(&target, deadline).await?;
         }
-        Ok(is_complete && Instant::now() < deadline)
+        Ok(Users {
+            opened: uris,
+            are_all: is_complete && Instant::now() < deadline,
+        })
+    }
+
+    /// Returns what is known about uses of `symbol` in components that the server cannot read, if there
+    /// may be any.
+    async fn unknown_uses(
+        &self,
+        req: &IpcRequest,
+        document: &SyncedDocument,
+        symbol: &str,
+    ) -> Result<Option<String>> {
+        let unknown = document.session.client.components().unknown();
+        if unknown.is_empty() {
+            return Ok(None);
+        }
+        let (file, symbol) = (document.path.clone(), symbol.to_string());
+        let (_, workspace_root) = requested_file(req)?;
+        let languages: Vec<Language> = unknown.iter().map(|(of, _)| of.language).collect();
+        let count = move || {
+            let name = symbol.rsplit('.').next().unwrap_or(&symbol);
+            let project = project_dir(&file, &workspace_root);
+            let (_, users) = read_source_files(&project, &workspace_root, |path, text| {
+                let language = Language::from_path(path).ok();
+                language.filter(|_| contains_word(&text, name))
+            });
+            let count = |language: &Language| {
+                let users = users.iter().flatten();
+                users.filter(|user| *user == language).count()
+            };
+            Ok(languages.iter().map(count).collect::<Vec<usize>>())
+        };
+        let counts = run_blocking(count).await?;
+        let gaps = unknown.iter().zip(counts).filter(|(_, users)| *users > 0);
+        let gaps = gaps.map(|((framework, obstacle), users)| {
+            let components = match users {
+                1 => "1 component of",
+                _ => &format!("{users} components of"),
+            };
+            format!(
+                "how {components} {} that mention this name use it is unknown, because {obstacle}",
+                framework.name
+            )
+        });
+        let gaps: Vec<String> = gaps.collect();
+        Ok((!gaps.is_empty()).then(|| gaps.join("; ")))
     }
 
     async fn rpc_context(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
@@ -583,8 +770,16 @@ impl DaemonState {
     }
 
     async fn rpc_outline(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
-        let SyncedDocument { session, uri, .. } = self.sync_requested_file(req, watch).await?;
-        let symbols = self.document_symbols(&session.client, &uri).await?;
+        let mut synced = self.sync_requested_file(req, watch).await?;
+        let language = Language::from_path(&synced.path)?;
+        let text = match language {
+            Language::Vue => Some(synced.take_text()?),
+            _ => None,
+        };
+        let SyncedDocument { session, uri, .. } = &synced;
+        let symbols = self
+            .document_symbols(&session.client, uri, language, text.as_deref())
+            .await?;
         Ok(json!({
             "uri": uri,
             "symbols": symbols.value,
@@ -596,9 +791,15 @@ impl DaemonState {
     ///
     /// They only depend on its text, so they are normally available at once. While loading a
     /// project, however, servers may not know the file for a moment and report nothing.
-    async fn document_symbols(&self, client: &LspClient, uri: &str) -> Result<LoadedAnswer> {
+    async fn document_symbols(
+        &self,
+        client: &LspClient,
+        uri: &str,
+        language: Language,
+        text: Option<&str>,
+    ) -> Result<LoadedAnswer> {
         let before = client.progress();
-        let first = client.document_symbol(uri).await;
+        let first = client.document_symbol(uri, language, text).await;
         if first.as_ref().is_ok_and(has_entries) {
             return first.map(|value| LoadedAnswer {
                 value,
@@ -615,7 +816,7 @@ impl DaemonState {
         }
         client
             .answer_when_loaded(QueryScope::File, self.cold_start(client), || {
-                client.document_symbol(uri)
+                client.document_symbol(uri, language, text)
             })
             .await
     }
@@ -634,6 +835,7 @@ impl DaemonState {
         req: &IpcRequest,
         watch: &HangWatch,
     ) -> Result<SyncedDocument> {
+        let received_at = Instant::now();
         let (file, workspace_root) = requested_file(req)?;
         let state = Arc::clone(self);
         let client = ClientContext::of(req);
@@ -647,7 +849,10 @@ impl DaemonState {
         if req.method != "lsp/outline" {
             session.await_changes().await;
         }
-        tokio::spawn(Self::sync_file(session, file))
+        // How long ago the command was given that the request belongs to. It may consist of many.
+        let age = req.params["age_ms"].as_u64().map(Duration::from_millis);
+        let since = age.and_then(|age| received_at.checked_sub(age));
+        tokio::spawn(Self::sync_file(session, file, since))
             .await
             .map_err(DaemonError::BackgroundTask)?
     }
@@ -697,19 +902,21 @@ async fn has_changed(
 /// only report on open files, so what they know about the rest is accidental.
 pub(super) fn summarize(
     store: &DiagnosticsStore,
-    of_compiler: bool,
+    // `Some` if it is from a compiler, and true if that stops at errors in other files.
+    stops_at_errors: Option<bool>,
     target: QueryTarget<'_>,
     with_hints: bool,
     mut verdict: Verdict,
 ) -> DiagnosticsSummary {
     let mut summary = store.query_with(target, MAX_DIAGNOSTICS_CAP, with_hints);
-    if of_compiler {
+    if let Some(stops) = stops_at_errors {
         let errors = store.errors_outside(target);
         summary.errors_elsewhere = errors.len();
         summary.first_error_elsewhere = errors.first().map(|error| (*error).clone());
-        let blocking = errors
-            .iter()
-            .any(|error| !is_independent_target(&error.uri, target));
+        let blocking = stops
+            && errors
+                .iter()
+                .any(|error| !is_independent_target(&error.uri, target));
         if verdict.is_complete() && blocking && !summary.has_errors() {
             verdict = Verdict::partial(
                 "errors in other files may have kept the compiler from checking this scope",
@@ -720,8 +927,16 @@ pub(super) fn summarize(
     summary
 }
 
+/// Returns the files that a check is about, which began with `document`.
+fn requested_files(req: &IpcRequest, document: &SyncedDocument) -> Vec<PathBuf> {
+    let whole_project = req.params["workspace_wide"].as_bool().unwrap_or(false);
+    let listed = req.params.get("files").filter(|_| whole_project).cloned();
+    let listed = listed.and_then(|files| serde_json::from_value(files).ok());
+    listed.unwrap_or_else(|| vec![document.path.clone()])
+}
+
 /// Returns the `file` and `workspace_root` parameters.
-fn requested_file(req: &IpcRequest) -> Result<(PathBuf, PathBuf)> {
+pub(super) fn requested_file(req: &IpcRequest) -> Result<(PathBuf, PathBuf)> {
     let file = required_str_param(&req.params, "file")?;
     // Guessing it from the file would let a link in the path move it.
     let workspace_root = optional_path_param(&req.params, "workspace_root")
@@ -736,7 +951,7 @@ fn requested_file(req: &IpcRequest) -> Result<(PathBuf, PathBuf)> {
     }
 }
 
-/// Returns true if the file belongs to a test, benchmark or example, on which no other crate
+/// Returns true if the file belongs to a test, benchmark or example of a crate, on which no other
 /// depends, and is not next to the checked file.
 fn is_independent_target(uri: &str, target: QueryTarget<'_>) -> bool {
     let Ok(path) = uri_to_path(uri) else {
@@ -799,7 +1014,12 @@ impl<'a> RequestedSymbol<'a> {
 
     /// Looks the symbol up among those of the document, or else in its text.
     async fn locate(&self, client: &LspClient, uri: &str) -> Result<ResolvedSymbol> {
-        let lookup = timeout(SYMBOL_LOOKUP_LIMIT, client.document_symbol(uri));
+        if matches!(self.language, Language::Vue | Language::Svelte) {
+            // Their servers would take longer for the symbols than for everything else.
+            return self.resolve(&Value::Null);
+        }
+        let symbols = client.document_symbol(uri, self.language, None);
+        let lookup = timeout(SYMBOL_LOOKUP_LIMIT, symbols);
         let symbols = match lookup.await {
             Ok(symbols) => null_unless_exited(symbols)?,
             Err(_) => Value::Null,
@@ -843,6 +1063,31 @@ impl<'a> RequestedSymbol<'a> {
         }
         Ok(response)
     }
+}
+
+/// Describes the places with `name` that Sorbet does not check, other than those `known` from its
+/// answer.
+async fn unchecked_by_sorbet(
+    req: &IpcRequest,
+    name: String,
+    known: HashSet<(PathBuf, u32)>,
+) -> Result<Option<String>> {
+    let (file, root) = requested_file(req)?;
+    let find = move || {
+        let mut places = sorbet::unchecked_uses(&file, &root, &name);
+        places.retain(|place| !known.contains(place));
+        let places = places.iter();
+        let places =
+            places.map(|(path, line)| format!("{}:{line}", format_path_display(path, Some(&root))));
+        Ok(places.collect::<Vec<String>>())
+    };
+    let places = run_blocking(find).await?;
+    Ok((!places.is_empty()).then(|| {
+        format!(
+            "Sorbet does not check some code that has this name as well: {}",
+            describe_list(&places)
+        )
+    }))
 }
 
 fn found_json(found: &ResolvedSymbol) -> Value {

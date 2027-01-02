@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use crate::daemon::files::read_text_within;
 use crate::daemon::root::Language;
 use crate::error::Result;
-use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticSeverity, DiagnosticsSummary};
+use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsSummary};
 use crate::lsp::fuzzy::{defined_names, strongest_mention, Mention};
 use crate::lsp::uri::{display_path, uri_to_path};
 use crate::tools::affected::{execute_tests_in, format_tests_text, AffectedTests, TestOutcome};
@@ -21,7 +21,7 @@ use crate::tools::callers::{is_import, uses_of};
 use crate::tools::changes::{changes_since, ChangedFile, FileState, Hunk};
 use crate::tools::check::{describe_files, execute_check_on, format_check_text, CheckTarget};
 use crate::tools::delete::Definition;
-use crate::tools::outline::{format_lines, is_name, symbols_of_all, OutlineSymbol};
+use crate::tools::outline::{format_lines, symbols_of_all, OutlineSymbol};
 use crate::tools::path_filter::is_production_path;
 use crate::tools::sources::read_source_files;
 use crate::tools::unused::is_entry_point;
@@ -156,9 +156,9 @@ pub async fn execute_review(
             summary.check = check;
             if let Some(check) = &mut summary.check {
                 let all = check.diagnostics.len();
-                check.diagnostics.retain(|item| {
-                    item.severity == DiagnosticSeverity::Error || is_on_changed_line(item, &sources)
-                });
+                check
+                    .diagnostics
+                    .retain(|item| item.is_failure() || is_on_changed_line(item, &sources));
                 summary.older_warnings = all - check.diagnostics.len();
             }
         }
@@ -225,7 +225,9 @@ async fn look_at(
     }
     forget_moved(&mut reviews);
     add_mentions(&mut reviews, root, cwd.as_deref()).await;
-    let left_out = add_uses(backend, &mut reviews, root, deadline, &mut summary.indexing).await;
+    let (left_out, gaps) =
+        add_uses(backend, &mut reviews, root, deadline, &mut summary.indexing).await;
+    summary.notes.extend(gaps);
     if left_out > 0 {
         summary
             .notes
@@ -360,7 +362,7 @@ fn add_changes(
         return;
     }
     if !symbol.is_container() || what == What::New {
-        if is_name(name) {
+        if symbol.has_name() {
             out.push(SymbolChange {
                 name: name.to_string(),
                 kind: symbol.kind.clone(),
@@ -374,7 +376,7 @@ fn add_changes(
                 name_line: symbol.name_line,
             });
         }
-        if !symbol.is_container() || is_name(name) {
+        if !symbol.is_container() || symbol.has_name() {
             return;
         }
     }
@@ -479,14 +481,15 @@ async fn add_mentions(
     }
 }
 
-/// Counts the uses of what was changed. Returns how many there was no answer for.
+/// Counts the uses of what was changed. Returns how many there was no answer for, and why there may be
+/// more uses.
 async fn add_uses(
     backend: &ToolBackend,
     reviews: &mut [(&ChangedFile, Vec<SymbolChange>)],
     root: &Path,
     deadline: Instant,
     indexing: &mut bool,
-) -> usize {
+) -> (usize, BTreeSet<String>) {
     let mut asked: Vec<(What, usize, usize)> = Vec::new();
     for (file, (_, changes)) in reviews.iter().enumerate() {
         let present = changes.iter().enumerate();
@@ -496,6 +499,7 @@ async fn add_uses(
     asked.sort_unstable();
     let total = asked.len();
     asked.truncate(MAX_COUNTED);
+    let started = Instant::now();
     let answers = {
         let reviews = &*reviews;
         let ask = |at: usize| {
@@ -508,18 +512,21 @@ async fn add_uses(
                 &change.name,
                 Some(change.name_line),
                 root,
+                started,
             )
         };
         ask_for_all(asked.len(), deadline, ask).await
     };
     let mut source = SourceLines::new(root);
     let mut answered = 0;
+    let mut gaps = BTreeSet::new();
     for ((_, file, index), answer) in asked.into_iter().zip(answers) {
         let Some(Ok(found)) = answer else {
             continue;
         };
         answered += 1;
         *indexing |= found.indexing;
+        gaps.extend(found.gap);
         let (file, changes) = &mut reviews[file];
         let change = &mut changes[index];
         let mut files = BTreeSet::new();
@@ -535,7 +542,7 @@ async fn add_uses(
         }
         change.uses = Some((count, files.len()));
     }
-    total - answered
+    (total - answered, gaps)
 }
 
 impl ReviewSummary {
@@ -676,6 +683,7 @@ fn describe_change(change: &SymbolChange) -> String {
 mod tests {
     use super::*;
     use crate::tools::changes::Hunk;
+    use crate::tools::outline::Word;
 
     fn symbol(
         kind: &str,
@@ -684,6 +692,7 @@ mod tests {
         children: &[OutlineSymbol],
     ) -> OutlineSymbol {
         OutlineSymbol {
+            word: Word::of(name, kind, Language::TypeScript),
             name: name.to_string(),
             kind: kind.to_string(),
             detail: None,

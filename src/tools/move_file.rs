@@ -3,7 +3,7 @@
 //! Most language servers know what has to change. Those for C, C++ and Python do not, or not always,
 //! but there the imports themselves say all that is needed.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -11,18 +11,21 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::task::spawn_blocking;
 
-use crate::daemon::files::{read_file, read_source_text, MAX_FILE_BYTES};
+use crate::daemon::files::{read_file, read_source_text, read_text_within, MAX_FILE_BYTES};
 use crate::daemon::root::{confine_path_to_workspace, Language};
 use crate::error::Result;
 use crate::lsp::diagnostics::DiagnosticItem;
+use crate::lsp::fuzzy::defined_names;
+use crate::lsp::masking::mask_non_code;
 use crate::lsp::verdict::CheckStatus;
 use crate::tools::check::describe_files;
 use crate::tools::dependents::{broken_script_imports, importers_of, project_dir};
 use crate::tools::edits::{
     apply_edits, describe_check, describe_list, push_obstacles, refused, ChangeOutcome, Edits,
-    FileChange, Judge, Proposal,
+    FileChange, Judge, NewDirs, Proposal,
 };
 use crate::tools::impact::FileReferenceCount;
+use crate::tools::path_moves::PathMove;
 use crate::tools::python_moves::MovedModule;
 use crate::tools::rename::{find_word, is_word_char};
 use crate::tools::sources::{is_own_source, read_other_files, read_source_files};
@@ -31,6 +34,10 @@ use crate::tools::{confine_to_current_workspace, format_path_display, is_indexin
 /// Files that are opened so that the server knows that they import the moved one. There are rarely
 /// that many, and the check finds what is wrong with the others.
 const MAX_OPENED: usize = 40;
+
+const STILL_LOADING: &str =
+    "the language server does not know the whole project yet, so that imports may be missing; \
+     retry in a moment, and look at the build files if that does not help";
 
 /// Result of `move`.
 #[derive(Debug, Serialize)]
@@ -82,11 +89,44 @@ pub async fn execute_move(
                 spawn_blocking(plan).await.map_err(std::io::Error::from)??
             }
             // The code does not depend on where a file is.
-            Language::Kotlin | Language::CSharp => Edits {
+            Language::Kotlin | Language::CSharp | Language::Elixir | Language::Swift => Edits {
                 files: Vec::new(),
                 moves: vec![(from, to)],
             },
-            _ => server_edits(backend, language, &from, &to, &root).await?,
+            Language::Php => {
+                let edits = class_edits(backend, &project, &from, &to, &root).await?;
+                let plan = move || path_edits(language, &project, &root, &from, &to, edits);
+                spawn_blocking(plan).await.map_err(std::io::Error::from)??
+            }
+            Language::Zig
+            | Language::Ruby
+            | Language::Lua
+            | Language::Luau
+            | Language::PowerShell
+            | Language::Bash => {
+                let plan = move || path_edits(language, &project, &root, &from, &to, Vec::new());
+                spawn_blocking(plan).await.map_err(std::io::Error::from)??
+            }
+            Language::Vue | Language::Svelte => {
+                let plan = move || path_edits(language, &project, &root, &from, &to, Vec::new());
+                spawn_blocking(plan).await.map_err(std::io::Error::from)??
+            }
+            _ => {
+                let edits = server_edits(backend, language, &from, &to, &root).await?;
+                if language.is_script() {
+                    // The server does not know those in components, or only some of them.
+                    let plan = move || component_edits(&project, &root, &from, &to, edits);
+                    spawn_blocking(plan).await.map_err(std::io::Error::from)??
+                } else if language == Language::Scala {
+                    let plan = move || {
+                        let edits = change_left_out_users(&project, &root, &from, edits);
+                        import_neighbors(&project, &root, &from, edits)
+                    };
+                    spawn_blocking(plan).await.map_err(std::io::Error::from)?
+                } else {
+                    edits
+                }
+            }
         }
     };
 
@@ -245,6 +285,11 @@ async fn server_edits(
 ) -> Result<Edits> {
     let mut importers = importers_of(root, from);
     importers.truncate(MAX_OPENED);
+    // The server for Java says nothing about a package that it does not know.
+    let new_dirs = match language {
+        Language::Java => NewDirs::above(to)?,
+        _ => NewDirs::default(),
+    };
     let response = backend
         .request(
             "lsp/move",
@@ -252,20 +297,434 @@ async fn server_edits(
                 "file": from.display().to_string(),
                 "workspace_root": root.display().to_string(),
                 "to": to.display().to_string(),
-                "importers": importers
+                "importers": importers,
+                "new_dirs": new_dirs.paths()
+            }),
+            true,
+        )
+        .await?;
+    drop(new_dirs);
+    if is_indexing(&response) {
+        return Err(refused(STILL_LOADING));
+    }
+    let (from, to, root) = (from.to_path_buf(), to.to_path_buf(), root.to_path_buf());
+    let read = move || checked_edits(&response["edit"], language, &from, &to, &root);
+    spawn_blocking(read).await.map_err(std::io::Error::from)?
+}
+
+/// Asks the server for PHP what has to change. A class is found by its name, which tells where its
+/// file is, so that it gets the name that belongs to the new place. Other files have no such name.
+async fn class_edits(
+    backend: &ToolBackend,
+    project: &Path,
+    from: &Path,
+    to: &Path,
+    root: &Path,
+) -> Result<Vec<FileChange>> {
+    let class = from.file_stem().unwrap_or_default().to_string_lossy();
+    let new_class = to.file_stem().unwrap_or_default().to_string_lossy();
+    let config = read_text_within(root, &project.join("composer.json")).unwrap_or_default();
+    let text = read_source_text(from)?;
+    let has_class = psr4_namespace(&config, &relative(from, project)).is_some_and(|namespace| {
+        let mut lines = text.lines().map(str::trim_start);
+        let declared = format!("namespace {namespace}");
+        let is_there = namespace.is_empty()
+            || lines.any(|line| line.trim_end_matches([';', '{', ' ']) == declared);
+        let kinds = ["class", "interface", "trait", "enum"];
+        let mut kinds = kinds.iter().map(|kind| format!("{kind} {class}"));
+        is_there && kinds.any(|kind| find_word(&text, &kind).next().is_some())
+    });
+    if !has_class {
+        return Ok(Vec::new());
+    }
+    let namespace = psr4_namespace(&config, &relative(to, project)).ok_or_else(|| {
+        refused(format!(
+            "composer.json has no PSR-4 rule for {}, so nothing tells in which namespace it would be",
+            format_path_display(to, Some(root))
+        ))
+    })?;
+    let response = backend
+        .request(
+            "lsp/rename",
+            json!({
+                "file": from.display().to_string(),
+                "workspace_root": root.display().to_string(),
+                "symbol": class,
+                "new_name": format!("{namespace}\\{new_class}")
             }),
             true,
         )
         .await?;
     if is_indexing(&response) {
-        return Err(refused(
-            "the language server is still loading the project and may not know all imports yet; \
-             retry in a moment",
-        ));
+        return Err(refused(STILL_LOADING));
     }
     let (from, to, root) = (from.to_path_buf(), to.to_path_buf(), root.to_path_buf());
-    let read = move || checked_edits(&response["edit"], language, &from, &to, &root);
-    spawn_blocking(read).await.map_err(std::io::Error::from)?
+    let read = move || checked_edits(&response["edit"], Language::Php, &from, &to, &root);
+    let edits = spawn_blocking(read).await.map_err(std::io::Error::from)??;
+    Ok(edits.files)
+}
+
+/// Returns the package of a file of Scala, and the offset behind its clauses. `None` for one that has
+/// no package, or several with braces.
+fn scala_package(code: &str) -> Option<(String, usize)> {
+    let mut names: Vec<&str> = Vec::new();
+    let mut end = 0;
+    let mut at = 0;
+    for line in code.split_inclusive('\n') {
+        at += line.len();
+        let Some(name) = line.strip_prefix("package ") else {
+            if line.trim().is_empty() {
+                continue;
+            }
+            break;
+        };
+        let name = name.trim();
+        let is_name = |c: char| is_word_char(c) || matches!(c, '.' | '`');
+        if name.is_empty() || !name.chars().all(is_name) {
+            return None;
+        }
+        names.push(name);
+        end = at;
+    }
+    (!names.is_empty()).then(|| (names.join("."), end))
+}
+
+/// Adds imports of what the moved file of Scala used without one, because it was in the same package.
+/// The server only thinks of those who use the file.
+fn import_neighbors(project: &Path, root: &Path, from: &Path, mut edits: Edits) -> Edits {
+    let Some(change) = edits.files.iter_mut().find(|file| file.path == from) else {
+        return edits;
+    };
+    let (Ok(old), Ok(new)) = (
+        String::from_utf8(change.old.clone()),
+        String::from_utf8(change.new.clone()),
+    ) else {
+        return edits;
+    };
+    let mask = |text: &str| mask_non_code(text, Language::Scala);
+    let code = mask(&new);
+    let (Some((old_package, _)), Some((new_package, end))) =
+        (scala_package(&mask(&old)), scala_package(&code))
+    else {
+        return edits;
+    };
+    if old_package == new_package {
+        return edits;
+    }
+    let definitions = |path: &Path, text: String| -> Vec<String> {
+        let code = mask_non_code(&text, Language::Scala);
+        let is_neighbor = path != from
+            && matches!(Language::from_path(path), Ok(Language::Scala))
+            && scala_package(&code).is_some_and(|(package, _)| package == old_package);
+        if !is_neighbor {
+            return Vec::new();
+        }
+        let lines: Vec<&str> = code.lines().collect();
+        let is_outside = |line: u32| {
+            let line = lines.get(line as usize).copied().unwrap_or_default();
+            !line.starts_with([' ', '\t'])
+        };
+        let names = defined_names(&text, Language::Scala).into_iter();
+        let names = names.filter(|(_, line)| is_outside(*line));
+        names.map(|(name, _)| name).collect()
+    };
+    let (_, found) = read_source_files(project, root, definitions);
+    let is_import = |at: usize| {
+        let line = code[..at].rfind('\n').map_or(0, |at| at + 1);
+        code[line..].trim_start().starts_with("import ")
+    };
+    let own = defined_names(&new, Language::Scala);
+    let is_needed = |name: &String| {
+        let is_own = own.iter().any(|(own, _)| own == name);
+        let mut places = find_word(&code, name).peekable();
+        // Members of others can have the same name.
+        let is_used = places.any(|at| at >= end && !code[..at].ends_with('.') && !is_import(at));
+        let mut places = find_word(&code, name);
+        is_used && !is_own && !places.any(is_import)
+    };
+    let names: BTreeSet<String> = found.into_iter().flatten().filter(is_needed).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let import = match names.as_slice() {
+        [] => return edits,
+        [name] => format!("import {old_package}.{name}"),
+        names => format!("import {old_package}.{{{}}}", names.join(", ")),
+    };
+    change.new = with_import(&new, end, &import).into_bytes();
+    change.places += 1;
+    edits
+}
+
+/// Puts an `import` behind the clauses of the package, which end at `end`.
+fn with_import(text: &str, end: usize, import: &str) -> String {
+    let line_end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let rest = text[end..].trim_start_matches(['\r', '\n']);
+    let gap = if rest.starts_with("import ") {
+        ""
+    } else {
+        line_end
+    };
+    format!("{}{line_end}{import}{line_end}{gap}{rest}", &text[..end])
+}
+
+/// Changes the users of the moved file of Scala that are missing in the answer of the server. It
+/// leaves out those that it has not read the index of since they were compiled.
+fn change_left_out_users(project: &Path, root: &Path, from: &Path, mut edits: Edits) -> Edits {
+    let Some(change) = edits.files.iter().find(|file| file.path == from) else {
+        return edits;
+    };
+    let old = String::from_utf8_lossy(&change.old);
+    let new = String::from_utf8_lossy(&change.new);
+    let package_in = |text: &str| Some(scala_package(&mask_non_code(text, Language::Scala))?.0);
+    let (Some(before), Some(after)) = (package_in(&old), package_in(&new)) else {
+        return edits;
+    };
+    if before == after {
+        return edits;
+    }
+    let lines: Vec<&str> = old.lines().collect();
+    let is_outside = |line: u32| {
+        let line = lines.get(line as usize).copied().unwrap_or_default();
+        !line.starts_with([' ', '\t'])
+    };
+    let names = defined_names(&old, Language::Scala).into_iter();
+    let names = names.filter(|(_, line)| is_outside(*line));
+    let moved = MovedNames {
+        before,
+        after,
+        names: names.map(|(name, _)| name).collect(),
+    };
+    let known: HashSet<&PathBuf> = edits.files.iter().map(|file| &file.path).collect();
+    let change_user = |path: &Path, text: String| {
+        let is_user = matches!(Language::from_path(path), Ok(Language::Scala));
+        if !is_user || known.contains(&path.to_path_buf()) {
+            return None;
+        }
+        let (new, places) = moved.update(&text)?;
+        Some(FileChange {
+            path: path.to_path_buf(),
+            old: text.into_bytes(),
+            new: new.into_bytes(),
+            places,
+        })
+    };
+    let (_, found) = read_source_files(project, root, change_user);
+    edits.files.extend(found.into_iter().flatten());
+    edits
+}
+
+/// What a file of Scala defines that gets into another package.
+struct MovedNames {
+    before: String,
+    after: String,
+    names: BTreeSet<String>,
+}
+
+impl MovedNames {
+    /// Returns the text of a user with the new package, and the number of changed places. `None` if
+    /// nothing has to change.
+    fn update(&self, text: &str) -> Option<(String, usize)> {
+        let (mut text, mut places) = (text.to_string(), 0);
+        let prefix = format!("{}.", self.before);
+        let code = mask_non_code(&text, Language::Scala);
+        let is_start = |at: usize| {
+            let previous = code[..at].chars().next_back();
+            !previous.is_some_and(|c| is_word_char(c) || c == '.')
+        };
+        // From the end, so that the other places stay where they are.
+        let found: Vec<usize> = code.match_indices(&prefix).map(|(at, _)| at).collect();
+        for at in found.into_iter().rev().filter(|&at| is_start(at)) {
+            let rest = &code[at + prefix.len()..];
+            let package_end = at + self.before.len();
+            let name: String = rest.chars().take_while(|&c| is_word_char(c)).collect();
+            if self.names.contains(&name) {
+                text.replace_range(at..package_end, &self.after);
+                places += 1;
+            } else if let Some(end) = rest.strip_prefix('{').and_then(|rest| rest.find('}')) {
+                let (start, end) = (at + prefix.len() + 1, at + prefix.len() + 1 + end);
+                let (gone, left): (Vec<&str>, Vec<&str>) =
+                    code[start..end].split(',').map(str::trim).partition(|one| {
+                        let word = one.split(|c| !is_word_char(c)).next().unwrap_or_default();
+                        self.names.contains(word)
+                    });
+                if gone.is_empty() {
+                    continue;
+                }
+                let line = code[..at].rfind('\n').map_or(0, |at| at + 1);
+                let import = format!("{}{}.{{{}}}", &code[line..at], self.after, gone.join(", "));
+                let import = import.replace(".{}", "");
+                if left.is_empty() {
+                    text.replace_range(at..package_end, &self.after);
+                } else {
+                    text.replace_range(start..end, &left.join(", "));
+                    text.insert_str(line, &format!("{import}\n"));
+                }
+                places += 1;
+            }
+        }
+        let code = mask_non_code(&text, Language::Scala);
+        let (package, end) = scala_package(&code).unwrap_or_default();
+        let sees = |other: &str| {
+            let all = ["*", "_"].map(|all| format!("import {other}.{all}"));
+            let clauses = code[..end].lines().map(str::trim_end);
+            let mut visible = String::new();
+            let is_clause = clauses
+                .filter_map(|line| line.strip_prefix("package "))
+                .any(|name| {
+                    let dot = if visible.is_empty() { "" } else { "." };
+                    visible = format!("{visible}{dot}{}", name.trim());
+                    visible == other
+                });
+            is_clause
+                || code
+                    .lines()
+                    .any(|line| all.iter().any(|all| line.trim() == all))
+        };
+        if package != self.after && sees(&self.before) && !sees(&self.after) {
+            let own = defined_names(&text, Language::Scala);
+            let is_import = |at: usize| {
+                let line = code[..at].rfind('\n').map_or(0, |at| at + 1);
+                code[line..].trim_start().starts_with("import ")
+            };
+            let is_needed = |name: &&String| {
+                let is_type = name.starts_with(char::is_uppercase);
+                let is_used = |at: usize| {
+                    let is_called = code[at + name.len()..].starts_with('(');
+                    !code[..at].ends_with('.') && !is_import(at) && (is_type || is_called)
+                };
+                let mut all = find_word(&code, name).filter(|&at| at >= end);
+                !own.iter().any(|(own, _)| own == *name)
+                    && !find_word(&code, name).any(is_import)
+                    && all.any(is_used)
+            };
+            let needed: Vec<&str> = self.names.iter().filter(is_needed).map(|n| &**n).collect();
+            let import = match needed.as_slice() {
+                [] => None,
+                [name] => Some(format!("import {}.{name}", self.after)),
+                names => Some(format!("import {}.{{{}}}", self.after, names.join(", "))),
+            };
+            if let Some(import) = import {
+                text = with_import(&text, end, &import);
+                places += 1;
+            }
+        }
+        (places > 0).then_some((text, places))
+    }
+}
+
+/// Adds what has to change in the components that import the script `from` to `edits`.
+fn component_edits(
+    project: &Path,
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    edits: Edits,
+) -> Result<Edits> {
+    let is_component = |path: &PathBuf| {
+        matches!(
+            Language::from_path(path),
+            Ok(Language::Vue | Language::Svelte)
+        )
+    };
+    if !importers_of(root, from).iter().any(is_component) {
+        return Ok(edits);
+    }
+    path_edits(Language::TypeScript, project, root, from, to, edits.files)
+}
+
+/// Works out how the paths in a project have to change. There may already be other `changes`.
+fn path_edits(
+    language: Language,
+    project: &Path,
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    changes: Vec<FileChange>,
+) -> Result<Edits> {
+    let is_wanted = |path: &Path| {
+        Language::from_path(path).is_ok_and(|other| match language {
+            Language::Lua | Language::Luau => matches!(other, Language::Lua | Language::Luau),
+            Language::Vue | Language::Svelte => other.is_script(),
+            // The server has done the rest.
+            Language::TypeScript => matches!(other, Language::Vue | Language::Svelte),
+            _ => other == language,
+        })
+    };
+    let (found, texts) =
+        read_source_files(project, root, |path, text| is_wanted(path).then_some(text));
+    if found.truncated {
+        return Err(refused("the project is too large to look at all paths"));
+    }
+    let names = found
+        .files
+        .iter()
+        .filter(|path| is_wanted(path) || language == Language::TypeScript);
+    let names = names.map(|path| relative(path, project)).collect();
+    let (old, new) = (relative(from, project), relative(to, project));
+    let paths = PathMove::new(language, project, old, new, names);
+    let mut changes: BTreeMap<PathBuf, FileChange> = changes
+        .into_iter()
+        .map(|change| (change.path.clone(), change))
+        .collect();
+    for (path, text) in found.files.iter().zip(texts) {
+        let Some(text) = text else {
+            continue;
+        };
+        let change = changes.remove(path).unwrap_or_else(|| FileChange {
+            path: path.clone(),
+            old: text.clone().into_bytes(),
+            new: text.into_bytes(),
+            places: 0,
+        });
+        let text = String::from_utf8_lossy(&change.new);
+        let (new, places) = paths.update(&relative(path, project), &text)?;
+        if change.places + places > 0 {
+            let change = FileChange {
+                new: new.into_bytes(),
+                places: change.places + places,
+                ..change
+            };
+            changes.insert(path.clone(), change);
+        }
+    }
+    Ok(Edits {
+        files: changes.into_values().collect(),
+        moves: vec![(from.to_path_buf(), to.to_path_buf())],
+    })
+}
+
+/// Returns the namespace that the classes in the directory of `file` have under the rules of a
+/// `composer.json`, all relative to its directory.
+fn psr4_namespace(config: &str, file: &str) -> Option<String> {
+    let config: Value = serde_json::from_str(config).ok()?;
+    let mut best: Option<(usize, String)> = None;
+    for section in ["autoload", "autoload-dev"] {
+        let rules = config[section]["psr-4"].as_object().into_iter().flatten();
+        for (prefix, dirs) in rules {
+            let dirs = match dirs {
+                Value::Array(dirs) => dirs.as_slice(),
+                dir => std::slice::from_ref(dir),
+            };
+            for dir in dirs.iter().filter_map(Value::as_str) {
+                let dir = dir.trim_start_matches("./").trim_end_matches('/');
+                let rest = match dir {
+                    "" | "." => Some(file),
+                    _ => file
+                        .strip_prefix(dir)
+                        .and_then(|rest| rest.strip_prefix('/')),
+                };
+                let Some(rest) = rest else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(length, _)| dir.len() > *length) {
+                    let inner = rest.rsplit_once('/').map_or("", |(inner, _)| inner);
+                    let parts = [prefix.trim_matches('\\'), &inner.replace('/', "\\")];
+                    let parts = parts.into_iter().filter(|part| !part.is_empty());
+                    best = Some((dir.len(), parts.collect::<Vec<_>>().join("\\")));
+                }
+            }
+        }
+    }
+    best.map(|(_, namespace)| namespace)
 }
 
 /// Reads what a language server wants to change, and makes sure that this is only about paths.
@@ -346,8 +805,12 @@ impl Names {
         let rest = |text: &str| {
             let is_import = |line: &&str| {
                 let line = line.trim_start();
-                language == Language::Java
-                    && (line.starts_with("import ") || line.starts_with("package "))
+                let starts: &[&str] = match language {
+                    Language::Java => &["import ", "package "],
+                    Language::Php => &["use ", "namespace "],
+                    _ => &[],
+                };
+                starts.iter().any(|start| line.starts_with(start))
             };
             let lines = text.lines().filter(|line| !is_import(line));
             let lines: Vec<&str> = lines.collect();
@@ -635,6 +1098,28 @@ mod tests {
     }
 
     #[test]
+    fn places_of_php_files_tell_their_namespaces() {
+        let config = r#"{
+            "autoload": { "psr-4": { "Shop\\": "src/", "Shop\\Admin\\": ["admin", "src/Admin/"] } },
+            "autoload-dev": { "psr-4": { "Shop\\Tests\\": "./tests/" } }
+        }"#;
+        for (file, namespace) in [
+            ("src/Money.php", Some("Shop")),
+            ("src/Base/Core/Money.php", Some("Shop\\Base\\Core")),
+            ("src/Admin/Page.php", Some("Shop\\Admin")),
+            ("admin/Users/Page.php", Some("Shop\\Admin\\Users")),
+            ("tests/MoneyTest.php", Some("Shop\\Tests")),
+            ("bin/Money.php", None),
+            ("srcs/Money.php", None),
+        ] {
+            assert_eq!(psr4_namespace(config, file).as_deref(), namespace, "{file}");
+        }
+        let flat = r#"{ "autoload": { "psr-4": { "": "" } } }"#;
+        assert_eq!(psr4_namespace(flat, "a/B.php").as_deref(), Some("a"));
+        assert_eq!(psr4_namespace("{", "a/B.php"), None);
+    }
+
+    #[test]
     fn target_is_a_free_place_in_the_project() {
         let (_tmp, root) = project(&[("src/a.ts", ""), ("src/b.ts", ""), ("lib/c.ts", "")]);
         let from = root.join("src").join("a.ts");
@@ -703,6 +1188,102 @@ mod tests {
         // The same error with the new path is no new one.
         let message = |path: &str| script.without_paths(&format!("no 'x' in \"{path}\""));
         assert_eq!(message("./price"), message("./lib/cost"));
+    }
+
+    #[test]
+    fn what_was_in_the_same_package_is_imported() {
+        let feature = "package shop.f3\n\n/** Cart, Left. */\nobject Feature:\n  \
+                       val a = Cart.total + helper(1) + x.Other + Own.b\n";
+        let (_tmp, root) = project(&[
+            ("src/f3/Feature.scala", feature),
+            (
+                "src/f3/Cart.scala",
+                "package shop.f3\n\nobject Cart:\n  def total = 1\n",
+            ),
+            (
+                "src/f3/Rest.scala",
+                "package shop\npackage f3\n\ndef helper(a: Int) = a\nclass Other\nclass Left\n\
+                 class Own\nobject Deep { class Inner }\n",
+            ),
+            ("src/f4/Cart.scala", "package shop.f4\n\nclass Own\n"),
+        ]);
+        let from = joined(&root, "src/f3/Feature.scala").unwrap();
+        let moved = |text: &str| {
+            let old = feature.to_string();
+            let edits = Edits {
+                files: vec![FileChange {
+                    path: from.clone(),
+                    old: old.into_bytes(),
+                    new: text.to_string().into_bytes(),
+                    places: 1,
+                }],
+                moves: Vec::new(),
+            };
+            let edits = import_neighbors(&root, &root, &from, edits);
+            String::from_utf8(edits.files[0].new.clone()).unwrap()
+        };
+        let own = "import shop.f4.Own\n";
+        let new = feature.replace("shop.f3\n\n", &format!("shop.extra\n\n{own}"));
+        let expected =
+            "package shop.extra\n\nimport shop.f3.{Cart, helper}\nimport shop.f4.Own\n/**";
+        assert!(moved(&new).starts_with(expected), "{}", moved(&new));
+        let new = feature
+            .replace("shop.f3", "shop.extra")
+            .replace("Own.b", "1");
+        let new = new.replace("helper(1)", "2").replace('\n', "\r\n");
+        let expected = "package shop.extra\r\n\r\nimport shop.f3.Cart\r\n\r\n/**";
+        assert!(moved(&new).starts_with(expected), "{}", moved(&new));
+        // It has everything as long as it stays in the package.
+        assert_eq!(moved(feature), feature);
+        assert_eq!(scala_package("package a {\n}\n"), None);
+        assert_eq!(scala_package("object A\n"), None);
+    }
+
+    #[test]
+    fn users_that_the_server_has_left_out_follow_as_well() {
+        let moved = MovedNames {
+            before: "shop.core".to_string(),
+            after: "shop.base".to_string(),
+            names: ["Money", "addTax"].map(str::to_string).into(),
+        };
+        let changed = |text: &str| moved.update(text).map_or(String::new(), |(new, _)| new);
+        let code = "package shop\n\nimport shop.core.Money\nimport shop.core.Money.total\n\n\
+                    val a = shop.core.addTax(1) // shop.core.Money\n\
+                    val b = my.shop.core.Money\nval c = shop.core.Moneys\n";
+        assert_eq!(
+            changed(code),
+            "package shop\n\nimport shop.base.Money\nimport shop.base.Money.total\n\n\
+             val a = shop.base.addTax(1) // shop.core.Money\n\
+             val b = my.shop.core.Money\nval c = shop.core.Moneys\n"
+        );
+        assert_eq!(
+            changed("import shop.core.{Cart, Money, addTax as tax}\n\nval a = Money\n"),
+            "import shop.base.{Money, addTax as tax}\nimport shop.core.{Cart}\n\nval a = Money\n"
+        );
+        assert_eq!(
+            changed("import shop.core.{Money}\n"),
+            "import shop.base.{Money}\n"
+        );
+        // Nobody needed an import before.
+        let neighbor = "package shop.core\n\nobject Cart:\n  val a = Money.total\n";
+        assert_eq!(
+            changed(neighbor),
+            neighbor.replace("core\n\n", "core\n\nimport shop.base.Money\n\n")
+        );
+        let chained = "package shop\npackage core\npackage deep\n\nval a = addTax(Money.a)\n";
+        assert!(changed(chained).contains("deep\n\nimport shop.base.{Money, addTax}\n\nval"));
+        let all = "package shop.a\n\nimport shop.core.*\n\nval a = Money\n";
+        assert!(changed(all).contains("import shop.base.Money\nimport shop.core.*\n"));
+        for same in [
+            "package shop.core\n\nval a = x.Money\n",
+            "package shop.core\n\nobject Money\nval a = Money\n",
+            "package shop.core\n\ndef a(addTax: Int) = addTax + 1\n",
+            "package shop.core\n\nimport x.Money\n\nval a = Money\n",
+            "package shop.core.deep\n\nval a = Money\n",
+            "package shop.base\n\nval a = Money\n",
+        ] {
+            assert_eq!(changed(same), "", "{same}");
+        }
     }
 
     #[test]

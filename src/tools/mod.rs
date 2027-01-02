@@ -15,13 +15,16 @@ pub mod hook;
 pub mod impact;
 pub mod imports;
 pub mod leftovers;
+mod links;
 pub mod map;
 pub mod move_file;
 pub mod outline;
 pub mod path_filter;
+mod path_moves;
 mod python_moves;
 pub mod rename;
 pub mod review;
+mod script_tests;
 pub mod several;
 pub mod sources;
 pub mod tsconfig;
@@ -34,9 +37,10 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Poll;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::time::{timeout_at, Instant};
 
@@ -54,7 +58,8 @@ use crate::lsp::uri::{strip_windows_verbatim_prefix, uri_to_path};
 /// Ends every result obtained from a language server that has not loaded the project yet, so
 /// that missing entries are not mistaken for a complete answer.
 pub const INDEXING_WARNING: &str =
-    "[warning: language server still indexing — results may be incomplete; retry in a moment]";
+    "[warning: the language server does not know the whole project yet, so results may be incomplete; \
+     retry in a moment, and look at the build files if that does not help]";
 
 /// Joins the `lines` of a text report, followed by [`INDEXING_WARNING`] if it applies.
 fn finish_report(mut lines: Vec<String>, indexing: bool) -> String {
@@ -72,12 +77,34 @@ fn is_indexing(response: &Value) -> bool {
         .unwrap_or(false)
 }
 
+/// Tells the daemon in the `params` of a request that it is one of many that belong together, the
+/// first of which was made when they `started`. The daemon then does not read files again that it has
+/// read since. Nobody who changes files in between may say so.
+fn note_start(params: &mut Value, started: Instant) {
+    // Rounded down, which makes the daemon take less for granted, and not more.
+    let age = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
+    params["age_ms"] = json!(age);
+}
+
 /// Requests that a single call sends at the same time.
 const PARALLEL_REQUESTS: usize = 4;
+
+/// The same for a server that takes its time for an answer, whether it has others to give or not.
+const PARALLEL_WAITS: usize = 32;
 
 /// Returns what `ask` returns for each index below `count`, as far as there is an answer before the
 /// `deadline`.
 async fn ask_for_all<T, F: Future<Output = T>>(
+    count: usize,
+    deadline: Instant,
+    ask: impl Fn(usize) -> F,
+) -> Vec<Option<T>> {
+    ask_at_once(PARALLEL_REQUESTS, count, deadline, ask).await
+}
+
+/// Like [`ask_for_all`], with up to `parallel` requests at the same time.
+async fn ask_at_once<T, F: Future<Output = T>>(
+    parallel: usize,
     count: usize,
     deadline: Instant,
     ask: impl Fn(usize) -> F,
@@ -101,9 +128,26 @@ async fn ask_for_all<T, F: Future<Output = T>>(
     };
     // The first request starts the daemon and the server, which the others would only wait for.
     work(1).await;
-    let workers: [_; PARALLEL_REQUESTS] = std::array::from_fn(|_| work(usize::MAX));
-    let [a, b, c, d] = workers;
-    tokio::join!(a, b, c, d);
+    let mut workers: Vec<_> = (0..parallel.min(count))
+        .map(|_| Some(Box::pin(work(usize::MAX))))
+        .collect();
+    std::future::poll_fn(|cx| {
+        for worker in &mut workers {
+            if worker
+                .as_mut()
+                .is_some_and(|work| work.as_mut().poll(cx).is_ready())
+            {
+                *worker = None;
+            }
+        }
+        match workers.iter().all(Option::is_none) {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
+    })
+    .await;
+    // They borrow the answers.
+    drop(workers);
     let mut answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
     std::mem::take(&mut *answers)
 }
@@ -327,6 +371,42 @@ impl SourceLines {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn requests_wait_together_but_never_too_many() {
+        use std::time::Duration;
+
+        let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let ask = |index: usize| {
+            let (now, most) = (&now, &most);
+            async move {
+                let count = now.fetch_add(1, Ordering::Relaxed) + 1;
+                most.fetch_max(count, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                now.fetch_sub(1, Ordering::Relaxed);
+                index
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let answers = ask_at_once(5, 11, deadline, ask).await;
+        assert_eq!(answers, (0..11).map(Some).collect::<Vec<_>>());
+        assert_eq!(most.load(Ordering::Relaxed), 5);
+
+        // What takes too long has no answer, and the rest keeps its own.
+        let ask = |index: usize| async move {
+            if index > 3 {
+                std::future::pending::<()>().await;
+            }
+            index
+        };
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let answers = ask_at_once(5, 7, deadline, ask).await;
+        assert_eq!(
+            answers,
+            [Some(0), Some(1), Some(2), Some(3), None, None, None]
+        );
+        assert!(ask_at_once(5, 0, deadline, ask).await.is_empty());
+    }
 
     #[test]
     fn files_outside_of_the_workspace_are_not_quoted() {

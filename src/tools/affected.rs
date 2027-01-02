@@ -4,7 +4,7 @@
 //! [`crate::tools::dependents`]. Tests are programs of the project, so they only run if the user
 //! trusts it. For any other project, the report contains the command.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -29,12 +29,13 @@ use crate::error::{CallwakeError, Result};
 use crate::ipc::processes::ProcessTree;
 use crate::lsp::uri::display_path;
 use crate::tools::build_tests::{
-    gradle_failures, is_java_test, java_test, CmakeBuild, CmakeBuilds,
+    gradle_failures, is_java_test, java_test, CmakeBuild, CmakeBuilds, JavaTest,
 };
 use crate::tools::check::describe_files;
-use crate::tools::dependents::{c_includes, find_dependents, project_dir, History};
+use crate::tools::dependents::{c_includes, find_users_at_run, project_dir, History};
 use crate::tools::format_path_display;
 use crate::tools::path_filter::is_test_file;
+use crate::tools::script_tests;
 use crate::tools::sources::collect_source_files;
 
 /// Time for all tests of a call. Unlike checks, they may take long, which clients that ask for the
@@ -54,6 +55,9 @@ const MAX_LINE_CHARS: usize = 400;
 
 /// Test files listed in a report.
 const MAX_LISTED: usize = 30;
+
+/// Commands with the same result that are listed in a report.
+const MAX_ALIKE: usize = 3;
 
 /// A program that runs tests of JavaScript and TypeScript.
 struct ScriptRunner {
@@ -133,10 +137,10 @@ pub enum TestOutcome {
 
 /// How to run some tests.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Plan {
-    dir: PathBuf,
+pub(super) struct Plan {
+    pub(super) dir: PathBuf,
     /// Selects the program among the tools for this language.
-    program: &'static str,
+    pub(super) program: &'static str,
     is_package: bool,
     args: Vec<String>,
     /// Runs instead of the program, and is a part of the project.
@@ -146,7 +150,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(dir: &Path, program: &'static str, args: &[&str]) -> Self {
+    pub(super) fn new(dir: &Path, program: &'static str, args: &[&str]) -> Self {
         Self {
             dir: dir.to_path_buf(),
             program,
@@ -170,7 +174,7 @@ impl Plan {
     }
 
     /// Returns the command for a shell.
-    fn command_line(&self, targets: &[String]) -> String {
+    pub(super) fn command_line(&self, targets: &[String]) -> String {
         let launcher = if self.is_package { "npx " } else { "" };
         let quoted = |arg: &String| {
             let is_plain = |c: char| c.is_alphanumeric() || "-_./:=@,".contains(c);
@@ -254,7 +258,7 @@ fn find_tests(
     }
     let mut causes = changed.clone();
     causes.extend(headers_of(&changed, root));
-    let found = find_dependents(root, &causes, history);
+    let found = find_users_at_run(root, &causes, history);
     let display = |path: &Path| format_path_display(path, Some(cwd));
 
     let mut tests = AffectedTests {
@@ -263,14 +267,25 @@ fn find_tests(
     };
     let mut plans: BTreeMap<Plan, Vec<String>> = BTreeMap::new();
     let mut without_runner = Vec::new();
+    let mut lacks_build = false;
+    let mut crate_files = Vec::new();
     let mut builds = CmakeBuilds::default();
     let affected = changed.iter().filter(|file| file.is_file());
     for file in affected.chain(&found.files) {
         let Ok(language) = Language::from_path(file) else {
             continue;
         };
+        if language == Language::Rust {
+            crate_files.push(file);
+        }
         if matches!(language, Language::C | Language::Cpp) {
             let Some(build) = builds.of(file, root) else {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                if is_test_file(&name.to_ascii_lowercase()) {
+                    tests.test_files.push(display(file));
+                    without_runner.push(display(file));
+                    lacks_build = true;
+                }
                 continue;
             };
             let targets = build.test_targets(file);
@@ -292,11 +307,24 @@ fn find_tests(
             Planned::Run(plan, target) => {
                 tests.test_files.push(display(file));
                 let targets = plans.entry(plan).or_default();
-                if !targets.contains(&target) {
+                if let Some(target) = target.filter(|target| !targets.contains(target)) {
                     targets.push(target);
                 }
             }
         }
+    }
+    let has_tests =
+        |file: &&&PathBuf| read_text_within(root, file).is_ok_and(|text| has_rust_tests(&text));
+    let mentioned: Vec<String> = crate_files
+        .iter()
+        .filter(has_tests)
+        .map(|file| display(file))
+        .collect();
+    if !mentioned.is_empty() {
+        // The other files only matter to Cargo.
+        let others: HashSet<String> = crate_files.iter().map(|file| display(file)).collect();
+        let is_shown = |file: &String| !others.contains(file) || mentioned.contains(file);
+        tests.test_files.retain(is_shown);
     }
     tests.runs = plans
         .into_iter()
@@ -316,12 +344,32 @@ fn find_tests(
             shorten_list(&without_runner)
         ));
     }
+    if lacks_build {
+        let note = "tests in C and C++ need a build directory that CMake has configured";
+        tests.notes.push(note.to_string());
+    }
     if found.truncated {
         tests
             .notes
             .push("the project has too many files to look at all of them".to_string());
     }
     Ok(tests)
+}
+
+/// Returns true if `text` in Rust looks like it has tests, including those in comments.
+fn has_rust_tests(text: &str) -> bool {
+    let marks = [
+        "test]",
+        "test(",
+        "(test)",
+        "[rstest",
+        "test_case",
+        "proptest!",
+        "quickcheck!",
+        "/// ```",
+        "//! ```",
+    ];
+    marks.iter().any(|mark| text.contains(mark))
 }
 
 /// Returns the headers that tell others about what the `changed` files of C and C++ contain. Tests
@@ -383,12 +431,31 @@ fn has_extension_in(dir: &Path, extension: &str) -> bool {
     names.any(|name| name.extension().is_some_and(|end| end == extension))
 }
 
-enum Planned {
+pub(super) enum Planned {
     /// The file has no tests of its own.
     NoTest,
     NoRunner,
-    /// Run this with the given argument.
-    Run(Plan, String),
+    /// Run this with the given argument, or by itself.
+    Run(Plan, Option<String>),
+}
+
+impl Planned {
+    pub(super) fn run(plan: Plan, target: String) -> Self {
+        Self::Run(plan, Some(target))
+    }
+
+    pub(super) fn alone(plan: Plan) -> Self {
+        Self::Run(plan, None)
+    }
+
+    pub(super) fn of_java(test: JavaTest) -> Self {
+        let plan = Plan {
+            wrapper: test.wrapper,
+            args: test.args,
+            ..Plan::new(&test.dir, test.program, &[])
+        };
+        Self::run(plan, test.class)
+    }
 }
 
 fn plan_for(file: &Path, language: Language, root: &Path) -> Planned {
@@ -424,7 +491,7 @@ fn plan_for(file: &Path, language: Language, root: &Path) -> Planned {
                 ..Plan::new(&dir, runner.name, runner.args)
             };
             let target = below(&dir);
-            Planned::Run(plan, target)
+            Planned::run(plan, target)
         }
         Language::Python if is_test && name != "conftest.py" => {
             let dir = closest_with(
@@ -433,7 +500,7 @@ fn plan_for(file: &Path, language: Language, root: &Path) -> Planned {
                 &["pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"],
             );
             let dir = dir.unwrap_or_else(|| project_dir(file, root));
-            Planned::Run(
+            Planned::run(
                 Plan::new(&dir, "pytest", &["-q", "--tb=short"]),
                 below(&dir),
             )
@@ -443,7 +510,7 @@ fn plan_for(file: &Path, language: Language, root: &Path) -> Planned {
                 let package = file.parent().unwrap_or(file).strip_prefix(&dir);
                 let package = package.unwrap_or(Path::new("")).to_string_lossy();
                 let target = format!("./{}", package.replace('\\', "/"));
-                Planned::Run(Plan::new(&dir, "go", &["test"]), target)
+                Planned::run(Plan::new(&dir, "go", &["test"]), target)
             }
             None => Planned::NoRunner,
         },
@@ -460,7 +527,7 @@ fn plan_for(file: &Path, language: Language, root: &Path) -> Planned {
             match package {
                 Some((dir, name)) => {
                     let plan = Plan::new(&cargo_workspace_root(dir), "cargo", &["test"]);
-                    Planned::Run(plan, format!("-p {name}"))
+                    Planned::run(plan, format!("-p {name}"))
                 }
                 None => Planned::NoTest,
             }
@@ -474,7 +541,7 @@ fn plan_for(file: &Path, language: Language, root: &Path) -> Planned {
             let dirs = file.ancestors().skip(1);
             let mut dirs = dirs.take_while(|dir| dir.starts_with(root));
             match dirs.find(|dir| has_extension_in(dir, "csproj")) {
-                Some(dir) => Planned::Run(Plan::new(dir, "dotnet", &["test"]), stem.to_string()),
+                Some(dir) => Planned::run(Plan::new(dir, "dotnet", &["test"]), stem.to_string()),
                 None => Planned::NoRunner,
             }
         }
@@ -482,23 +549,16 @@ fn plan_for(file: &Path, language: Language, root: &Path) -> Planned {
             if !is_java_test(name.trim_end_matches(".java").trim_end_matches(".kt")) {
                 return Planned::NoTest;
             }
-            let Some(test) = java_test(file, root) else {
-                return Planned::NoRunner;
-            };
-            let plan = Plan {
-                wrapper: test.wrapper,
-                args: test.args,
-                ..Plan::new(&test.dir, test.program, &[])
-            };
-            Planned::Run(plan, test.class)
+            java_test(file, root).map_or(Planned::NoRunner, Planned::of_java)
         }
         // Those of C and C++ are planned by their build.
         Language::Python | Language::Go | Language::C | Language::Cpp => Planned::NoTest,
+        _ => script_tests::plan(file, language, root),
     }
 }
 
 /// Returns the closest directory around `file` that contains one of `names`.
-fn closest_with(file: &Path, root: &Path, names: &[&str]) -> Option<PathBuf> {
+pub(super) fn closest_with(file: &Path, root: &Path, names: &[&str]) -> Option<PathBuf> {
     let dirs = file.ancestors().skip(1);
     let mut dirs = dirs.take_while(|dir| dir.starts_with(root));
     let found = dirs.find(|dir| names.iter().any(|name| dir.join(name).is_file()));
@@ -561,8 +621,10 @@ impl TestRun {
             vec!["--filter".to_string(), classes.join("|")]
         } else if plan.program == "mvn" {
             vec![format!("-Dtest={}", targets.join(","))]
-        } else {
+        } else if targets.is_empty() {
             targets
+        } else {
+            script_tests::arguments(plan.program, &targets).unwrap_or(targets)
         };
         let command = plan.command_line(&targets);
         plan.args.extend(targets);
@@ -623,7 +685,7 @@ async fn run_plan(
         "gradle" | "mvn" => Language::Java,
         "dotnet" => Language::CSharp,
         "ctest" => Language::Cpp,
-        _ => Language::TypeScript,
+        other => script_tests::language_of(other).unwrap_or(Language::TypeScript),
     };
     let search = SearchPath::from_env(None);
     let locate = |name: &str| {
@@ -642,6 +704,8 @@ async fn run_plan(
     let program = match &plan.wrapper {
         // The path with which Windows would start a script must not be a verbatim one.
         Some(wrapper) => PathBuf::from(display_path(wrapper)),
+        // Windows comes with an older one that has another name.
+        None if plan.program == "pwsh" => locate("pwsh").or_else(|_| locate("powershell"))?,
         None => locate(plan.program)?,
     };
     let time = SystemTime::now();
@@ -740,12 +804,11 @@ fn condense(output: &str, success: bool) -> String {
             None => line.to_string(),
         }
     });
-    let lines: Vec<String> = lines
-        .filter(|line| {
-            let line = line.trim();
-            !line.is_empty() && !is_about_success(line) && !is_library_frame(line)
-        })
-        .collect();
+    let lines = lines.filter(|line| {
+        let line = line.trim();
+        !line.is_empty() && !is_about_success(line) && !is_library_frame(line)
+    });
+    let lines = without_phpunit_remarks(without_empty_groups(lines.collect()));
     if success {
         return lines[lines.len().saturating_sub(3)..].join("\n");
     }
@@ -768,6 +831,43 @@ fn condense(output: &str, success: bool) -> String {
     let tail = lines[lines.len() - tail..].iter().map(String::as_str);
     let shown = head.chain([left_out.as_str()]).chain(tail);
     shown.collect::<Vec<_>>().join("\n")
+}
+
+/// Removes the headings of Pester that have no failure below them.
+fn without_empty_groups(lines: Vec<String>) -> Vec<String> {
+    let depth = |line: &str| match line.trim() {
+        line if line.starts_with("Describing ") => 0,
+        line if line.starts_with("Context ") => 1,
+        _ => 2,
+    };
+    let mut kept: Vec<String> = Vec::new();
+    for line in lines.into_iter().rev() {
+        let next = kept.last().map_or(0, |next| depth(next));
+        if depth(&line) == 2 || depth(&line) < next {
+            kept.push(line);
+        }
+    }
+    kept.reverse();
+    kept
+}
+
+/// Removes the lists in which PHPUnit names tests that did not fail, such as those without an
+/// assertion. Its last line still counts them.
+fn without_phpunit_remarks(mut lines: Vec<String>) -> Vec<String> {
+    if !lines.iter().any(|line| line.starts_with("PHPUnit ")) {
+        return lines;
+    }
+    let mut is_remark = false;
+    lines.retain(|line| {
+        if line.starts_with("There w") && line.ends_with(':') {
+            is_remark = !line.contains("failure") && !line.contains("error");
+        } else if matches!(line.as_str(), "--" | "FAILURES!" | "ERRORS!") || line.starts_with("OK")
+        {
+            is_remark = false;
+        }
+        !is_remark
+    });
+    lines
 }
 
 /// Tells whether a runner says with `line` that a single test passed, or that it has begun.
@@ -806,10 +906,68 @@ fn is_about_success(line: &str) -> bool {
         "Finished ",
         "Running ",
         "Doc-tests ",
+        // Pester
+        "[+] ",
+        // XCTest and Swift Testing
+        "Building for debugging",
+        "Build complete!",
+        "\u{25c7} ",
+        // sbt
+        "[info] welcome to sbt",
+        "[info] loading ",
+        "[info] set current project",
+        "[info] resolving ",
+        "[info] compiling ",
+        "[info] done compiling",
+        "Picked up JAVA_TOOL_OPTIONS",
+        "Picked up _JAVA_OPTIONS",
     ];
     STARTS.iter().any(|start| line.starts_with(start))
         || (line.starts_with("test ") && line.ends_with("... ok"))
         || line == "[ERROR]"
+        || is_about_munit_success(line)
+        || is_about_swift_success(line)
+        || is_progress_of_dart(line)
+}
+
+/// `Test Case 'A.test' passed (0.1 seconds)`, and `[3/20] Compiling Shop Cart.swift`.
+fn is_about_munit_success(line: &str) -> bool {
+    if let Some((suite, "started")) = line
+        .strip_prefix("Test run ")
+        .and_then(|run| run.split_once(' '))
+    {
+        return !suite.is_empty();
+    }
+    if let Some((suite, time)) = line.split_once(": finished ") {
+        let time = time.strip_suffix('s').map(str::parse::<f64>);
+        return !suite.contains(' ') && time.is_some_and(|time| time.is_ok());
+    }
+    line.starts_with("Test run ") && line.contains(" finished: 0 failed,")
+}
+
+fn is_about_swift_success(line: &str) -> bool {
+    if let Some(rest) = line.strip_prefix('[') {
+        let count = rest.split(']').next().unwrap_or_default();
+        return count.contains('/')
+            && count
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '/' || c.is_whitespace());
+    }
+    let is_about_test = line.starts_with("Test Case '") || line.starts_with("Test Suite '");
+    is_about_test
+        && [" started", "' passed"]
+            .iter()
+            .any(|end| line.contains(end))
+}
+
+/// `00:01 +12 -1: test/cart_test.dart: adds`, unless it is the line of a failure or the result.
+fn is_progress_of_dart(line: &str) -> bool {
+    let Some((time, rest)) = line.split_once(" +") else {
+        return false;
+    };
+    let is_time = time.contains(':') && time.chars().all(|c| c.is_ascii_digit() || c == ':');
+    let text = rest.split_once(": ").map_or("", |(_, text)| text);
+    is_time && !text.ends_with("[E]") && !text.ends_with("failed.") && !text.ends_with("passed!")
 }
 
 /// Tells whether `line` belongs to a stack trace, but names code that is not part of the project.
@@ -895,7 +1053,22 @@ pub fn format_tests_text(tests: &AffectedTests, run: bool) -> String {
             lines.push(format!("  ...and {more} more"));
         }
     }
-    for test in &tests.runs {
+    // Languages without a runner have a command for each file, most of which pass.
+    let is_alike = |one: &TestRun, other: &TestRun| {
+        one.outcome != TestOutcome::Failed
+            && (one.outcome, &one.reason) == (other.outcome, &other.reason)
+    };
+    for (index, test) in tests.runs.iter().enumerate() {
+        let before = tests.runs[..index].iter();
+        let before = before.filter(|other| is_alike(other, test)).count();
+        if before >= MAX_ALIKE {
+            let more = tests.runs[index..].iter();
+            let more = more.filter(|other| is_alike(other, test)).count();
+            if before == MAX_ALIKE {
+                lines.push(format!("  ...and {more} more like this"));
+            }
+            continue;
+        }
         let place = match test.dir.as_str() {
             "." => String::new(),
             dir => format!(" (in {dir})"),
@@ -1001,6 +1174,48 @@ mod tests {
         assert_eq!(tests.notes, ["no command is known for a.test.ts"]);
         let text = format_tests_text(&tests, true);
         assert!(text.contains("[status: not run | 1 file"), "{text}");
+    }
+
+    #[test]
+    fn tests_in_c_are_found_through_the_files_behind_headers() {
+        let files = [
+            ("src/tax.h", "int tax(int net);"),
+            ("src/tax.c", "#include \"tax.h\"\n"),
+            ("src/cart.h", "int total(void);"),
+            ("src/cart.c", "#include \"cart.h\"\n#include \"tax.h\"\n"),
+            ("src/other.h", "int other(void);"),
+            ("src/other.c", "#include \"other.h\"\n"),
+            ("test/cart_test.c", "#include \"../src/cart.h\"\n"),
+            ("test/test_other.c", "#include \"../src/other.h\"\n"),
+        ];
+        for changed in ["src/tax.h", "src/tax.c", "src/cart.c"] {
+            let (found, tests) = commands(&files, changed);
+            assert!(found.is_empty(), "{changed}: {found:?}");
+            assert_eq!(tests.test_files, ["test/cart_test.c"], "{changed}");
+            assert_eq!(
+                tests.notes,
+                [
+                    "no command is known for test/cart_test.c",
+                    "tests in C and C++ need a build directory that CMake has configured"
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn only_files_of_crates_that_have_tests_are_named() {
+        let files = [
+            ("Cargo.toml", "[package]\nname = \"a\"\n"),
+            ("src/lib.rs", "pub mod cart;\npub mod price;\n"),
+            (
+                "src/cart.rs",
+                "use crate::price::tax;\n#[cfg(test)]\nmod tests {}\n",
+            ),
+            ("src/price.rs", "pub fn tax() {}\n"),
+        ];
+        let (found, tests) = commands(&files, "src/price.rs");
+        assert_eq!(found, ["> cargo test -p a"]);
+        assert_eq!(tests.test_files, ["src/cart.rs"]);
     }
 
     #[test]
@@ -1194,6 +1409,89 @@ mod tests {
         let wide = "x".repeat(100_000);
         assert!(condense(&wide, false).len() < 1_000);
         assert_eq!(condense("", false), "");
+    }
+
+    #[test]
+    fn tests_that_pass_are_left_out_for_all_runners() {
+        let phpunit = "PHPUnit 12.5.52 by Sebastian Bergmann and contributors.\n\nFRR  3 / 3\n\n\
+                       There was 1 failure:\n\n1) MoneyTest::testTax\nFailed asserting that 125 is \
+                       identical to 120.\n\n--\n\nThere were 2 risky tests:\n\n1) ATest::testA\n\
+                       This test did not perform any assertions\n\nFAILURES!\nTests: 3, Risky: 2.\n";
+        let shown = condense(phpunit, false);
+        assert!(shown.contains("There was 1 failure:\n1) MoneyTest::testTax\nFailed"));
+        assert!(
+            shown.ends_with("120.\n--\nFAILURES!\nTests: 3, Risky: 2."),
+            "{shown}"
+        );
+        let pester = "Describing Cart\n  [+] adds 12ms\nDescribing Money\n  Context Tax\n    [+] runs 3ms\n  \
+                      Context Price\n    [-] adds 5ms\n      wrong tax\nDescribing End\n  [+] runs 1ms\n\
+                      Passed: 3 Failed: 1\n";
+        assert_eq!(
+            condense(pester, false),
+            "Describing Money\n  Context Price\n    [-] adds 5ms\n      wrong tax\nDescribing End\n\
+             Passed: 3 Failed: 1"
+        );
+        let dart = "00:00 +0: loading test/a_test.dart\n00:01 +1 -1: test/a_test.dart: adds [E]\n  \
+                    Expected: <1>\n00:01 +2 -1: test/a_test.dart: shows\n00:01 +2 -1: Some tests failed.\n";
+        assert_eq!(
+            condense(dart, false),
+            "00:01 +1 -1: test/a_test.dart: adds [E]\n  Expected: <1>\n00:01 +2 -1: Some tests failed."
+        );
+        let swift = "Building for debugging...\n[3/20] Compiling Shop Cart.swift\nBuild complete! (2 s)\n\
+                     Test Suite 'CartTests' started at 2027-01-02\nTest Case 'CartTests.testA' started at \
+                     2027\nTest Case 'CartTests.testA' passed (0.1 seconds)\n/p/A.swift:9: error: CartTests.testB \
+                     : XCTAssertEqual failed\nTest Case 'CartTests.testB' failed (0.1 seconds)\n";
+        assert_eq!(
+            condense(swift, false),
+            "/p/A.swift:9: error: CartTests.testB : XCTAssertEqual failed\n\
+             Test Case 'CartTests.testB' failed (0.1 seconds)"
+        );
+        let munit = "Picked up JAVA_TOOL_OPTIONS: -Xmx1g\nTest run shop.ATest started\n\
+                     shop.ATest: finished 0.038s\n\
+                     Test run shop.ATest finished: 0 failed, 0 ignored, 1 total 0.054s\n\
+                     Test run shop.BTest started\n==> X shop.BTest.adds the tax 0.04s\n\
+                     job: finished in 3 days\n\
+                     Test run shop.BTest finished: 1 failed, 0 ignored, 1 total 0.041s";
+        assert_eq!(
+            condense(munit, false),
+            "==> X shop.BTest.adds the tax 0.04s\njob: finished in 3 days\n\
+             Test run shop.BTest finished: 1 failed, 0 ignored, 1 total 0.041s"
+        );
+    }
+
+    #[test]
+    fn commands_with_the_same_result_are_counted() {
+        let run = |file: usize, outcome, reason: Option<&str>| TestRun {
+            dir: ".".to_string(),
+            command: format!("bash test/{file}.sh"),
+            outcome,
+            reason: reason.map(str::to_string),
+            duration_ms: 100,
+            output: String::new(),
+            plan: Plan::new(Path::new("."), "bash", &[]),
+        };
+        let report = |runs: Vec<TestRun>| {
+            let tests = AffectedTests {
+                changed: vec!["lib.sh".to_string()],
+                test_files: runs.iter().map(|run| run.command.clone()).collect(),
+                runs,
+                notes: Vec::new(),
+            };
+            format_tests_text(&tests, true)
+        };
+        let failed = [7, 9];
+        let runs = (0..10).map(|file| match failed.contains(&file) {
+            true => run(file, TestOutcome::Failed, None),
+            false => run(file, TestOutcome::Passed, None),
+        });
+        let text = report(runs.collect());
+        assert_eq!(text.matches("Passed in").count(), 3, "{text}");
+        assert!(text.contains("\n  ...and 5 more like this\n"), "{text}");
+        assert_eq!(text.matches("FAILED in").count(), 2, "{text}");
+        let runs = (0..9).map(|file| run(file, TestOutcome::NotRun, Some("no bash")));
+        let text = report(runs.collect());
+        assert_eq!(text.matches("no bash").count(), 3, "{text}");
+        assert!(text.contains("...and 6 more like this"), "{text}");
     }
 
     #[test]

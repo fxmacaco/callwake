@@ -31,7 +31,7 @@ We aim to acknowledge reports within 48 hours and coordinate a fix before public
 - **Files stay inside the workspace:** Paths that leave it are rejected, including links, junctions and network paths, and files above 16 MiB are not read. See [Files](docs/SECURITY.md#files).
 - **One channel per user:** A Unix socket or named pipe that only your user can open. See [Local IPC](docs/SECURITY.md#local-ipc).
 - **Zero telemetry:** Only `update`, `doctor` and `ui` connect to GitHub, and `CALLWAKE_NO_UPDATE_CHECK=1` turns off the daily check of the last two. `setup` downloads language servers from their makers, after it has asked. The dashboard only listens on `127.0.0.1`. See [Network](docs/SECURITY.md#network).
-- **Verifiable releases:** Archives carry a signed attestation of the workflow and tag that built them. See [Releases](docs/SECURITY.md#releases).
+- **Verifiable releases:** Archives carry a signed attestation of the workflow and tag that built them, and `callwake update` only installs them with a valid one. See [Releases](docs/SECURITY.md#releases).
 - **Code only changes when asked:** `rename`, `move`, `delete`, `check --fix` and `undo` are the only commands that change source code. If a change leads to new errors, all files get their old content back. See [Files](docs/SECURITY.md#files).
 
 Language servers are not sandboxed. `rust-analyzer`, for example, runs build scripts and procedural macros, so open an untrusted Rust project with the same care as in an editor.

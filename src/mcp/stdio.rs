@@ -59,9 +59,9 @@ const TOOLS_TTL: Duration = Duration::from_secs(60 * 60);
 /// What clients tell the model about this server, for example to find its tools when they are
 /// loaded on demand. Like the schema, every client pays for it.
 const INSTRUCTIONS: &str =
-    "Answers from warm language servers for TypeScript, JavaScript, Python, \
-    Rust, Go, Java, Kotlin, C#, C and C++. Use check after edits, review before a commit, and context, outline \
-    and impact instead of reading and searching files.";
+    "Answers from warm language servers for most languages, also Vue, \
+    Svelte, Bash and PowerShell. Use check after edits, review before a commit, and context, outline and \
+    impact instead of reading and searching files.";
 
 /// Hard character cap on the serialized MCP `tools/list` schema payload.
 pub const MAX_MCP_SCHEMA_CHARS: usize = 2_120;

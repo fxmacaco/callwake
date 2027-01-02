@@ -23,6 +23,10 @@ pub const LIBRARY_DELAY: Duration = Duration::from_secs(7);
 /// Time for the server to send the report of an analysis that it has finished.
 pub const REPORT_DELAY: Duration = Duration::from_millis(500);
 
+/// Why a file without errors may have some, see [`Sources::ignores`].
+pub(crate) const IGNORED: &str =
+    "the configuration of the project has the language server report nothing in this file";
+
 /// The files that a project includes.
 #[derive(Debug)]
 pub struct Sources {
@@ -30,6 +34,8 @@ pub struct Sources {
     is_configured: bool,
     include: Vec<Vec<String>>,
     exclude: Vec<Vec<String>>,
+    /// Files in which nothing is reported.
+    ignore: Vec<Vec<String>>,
 }
 
 impl Sources {
@@ -46,8 +52,12 @@ impl Sources {
                     config.map(from_toml)
                 }),
         };
-        let (include, exclude) = config.unwrap_or_default();
-        let is_configured = include.is_some() || exclude.is_some();
+        let Patterns {
+            include,
+            exclude,
+            ignore,
+        } = config.unwrap_or_default();
+        let is_configured = include.is_some() || exclude.is_some() || ignore.is_some();
         let to_parts = |patterns: Vec<String>| {
             let patterns = patterns.iter();
             patterns
@@ -63,7 +73,14 @@ impl Sources {
             is_configured,
             include: to_parts(include.unwrap_or_else(|| vec![String::new()])),
             exclude: to_parts(exclude.unwrap_or_else(default_exclude)),
+            ignore: to_parts(ignore.unwrap_or_default()),
         }
+    }
+
+    /// Returns true if the server keeps the errors in the file at `path` to itself.
+    pub fn ignores(&self, path: &Path) -> bool {
+        let path = parts(path).filter(|_| !self.ignore.is_empty());
+        path.is_some_and(|path| self.ignore.iter().any(|it| matches(it, &path)))
     }
 
     /// Returns true if the server takes the file at `path` for a part of the project.
@@ -93,7 +110,7 @@ pub fn without_excluded(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
             let (sources, has_any) = configured
                 .entry(project)
                 .or_insert_with_key(|project| (Sources::of(project), false));
-            *has_any = *has_any || sources.contain(file);
+            *has_any = *has_any || (sources.contain(file) && !sources.ignores(file));
         }
     }
     configured.retain(|_, (sources, has_any)| sources.is_configured && *has_any);
@@ -101,23 +118,30 @@ pub fn without_excluded(mut files: Vec<PathBuf>) -> Vec<PathBuf> {
         files.retain(|file| {
             let project = is_module(file).then(|| project_of(file)).flatten();
             let sources = project.and_then(|project| configured.get(&project));
-            sources.is_none_or(|(sources, _)| sources.contain(file))
+            sources.is_none_or(|(sources, _)| sources.contain(file) && !sources.ignores(file))
         });
     }
     files
 }
 
-type Patterns = (Option<Vec<String>>, Option<Vec<String>>);
+/// Lists of files in a configuration.
+#[derive(Default)]
+struct Patterns {
+    include: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+    ignore: Option<Vec<String>>,
+}
 
 fn from_json(config: &Value) -> Patterns {
     let list = |key: &str| {
         let values = config.get(key)?.as_array()?.iter();
         Some(values.filter_map(|it| Some(it.as_str()?.to_string())))
     };
-    (
-        list("include").map(Iterator::collect),
-        list("exclude").map(Iterator::collect),
-    )
+    Patterns {
+        include: list("include").map(Iterator::collect),
+        exclude: list("exclude").map(Iterator::collect),
+        ignore: list("ignore").map(Iterator::collect),
+    }
 }
 
 fn from_toml(config: &Item) -> Patterns {
@@ -125,10 +149,11 @@ fn from_toml(config: &Item) -> Patterns {
         let values = config.get(key)?.as_array()?.iter();
         Some(values.filter_map(|it| Some(it.as_str()?.to_string())))
     };
-    (
-        list("include").map(Iterator::collect),
-        list("exclude").map(Iterator::collect),
-    )
+    Patterns {
+        include: list("include").map(Iterator::collect),
+        exclude: list("exclude").map(Iterator::collect),
+        ignore: list("ignore").map(Iterator::collect),
+    }
 }
 
 /// Returns the names that an absolute path or pattern consists of.

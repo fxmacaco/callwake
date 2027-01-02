@@ -225,9 +225,41 @@ fn is_for_import(path: &Path, text: &str, project: &Path) -> bool {
         }
         Language::C | Language::Cpp => ["h", "hh", "hpp", "hxx"].contains(&extension),
         Language::Rust => dirs.split('/').any(|dir| dir == "src"),
+        Language::Svelte => true,
+        Language::Vue => !finds_components(path, project),
+        // Others can only import what is outside of `src`.
+        Language::Dart => format!("/{dirs}/").contains("/lib/src/") && !text.contains(" main("),
+        // Each file has to be imported, apart from the one that a program or library starts with.
+        Language::Zig => stem != "root" && !text.contains("pub fn main("),
         // Classes are found by their names, and a package of Go consists of all files.
         _ => false,
     }
+}
+
+/// Returns true if a tool imports the components of a project of Vue wherever they are used, under
+/// names that depend on its configuration.
+fn finds_components(path: &Path, project: &Path) -> bool {
+    let dirs = path.ancestors().skip(1);
+    let mut dirs = dirs.take_while(|dir| dir.starts_with(project));
+    dirs.any(|dir| {
+        let manifest = read_text_within(project, &dir.join("package.json"));
+        manifest.is_ok_and(|text| {
+            let tools = ["\"nuxt\"", "\"unplugin-vue-components\""];
+            tools.iter().any(|tool| text.contains(tool))
+        })
+    })
+}
+
+/// Returns the other way to write the name of a component, such as `price-tag` for `PriceTag`.
+fn with_hyphens(name: &str) -> String {
+    let mut text = String::new();
+    for c in name.chars() {
+        if c.is_uppercase() && !text.is_empty() {
+            text.push('-');
+        }
+        text.extend(c.to_lowercase());
+    }
+    text
 }
 
 /// How others would name a file.
@@ -306,6 +338,15 @@ impl<'a> Text<'a> {
             let before = self.text[..at].trim_end();
             before.ends_with("mod") && self.language == Some(Language::Rust)
         };
+        if matches!(file.language, Language::Vue | Language::Svelte) {
+            let is_tag = |name: &str| {
+                let mut found = occurrences(&self.text, name);
+                found.any(|at| self.text[..at].ends_with(['<', '"', '\'']))
+            };
+            if is_tag(&file.stem) || is_tag(&with_hyphens(&file.stem)) {
+                return true;
+            }
+        }
         occurrences(&self.text, &file.stem).any(|at| {
             let end = at + file.stem.len();
             let starts = self.text[..at].ends_with(['/', '\\', '.', '"', '\'', '`', '<']);
@@ -824,6 +865,75 @@ mod tests {
             ("js/global.js", "exports.a = 1;\n"),
         ]);
         assert_eq!(files, ["src/left.ts", "src/old/used.ts"]);
+    }
+
+    #[test]
+    fn components_that_nothing_imports_are_found() {
+        let component = "<script setup>\nconst a = 1;\n</script>\n";
+        let files =
+            |manifest| {
+                [
+                ("package.json", manifest),
+                ("src/main.js", "import App from './App.vue';\nimport './plugins';\n"),
+                (
+                    "src/plugins.js",
+                    "app.component('global-tag', defineAsyncComponent(a));\nexport default 1;\n",
+                ),
+                (
+                    "src/App.vue",
+                    "<script setup>\nimport Used from './parts/Used.vue';\n</script>\n\
+                     <template><Used/><global-tag></global-tag></template>\n",
+                ),
+                ("src/parts/Used.vue", component),
+                ("src/parts/GlobalTag.vue", component),
+                ("src/parts/Left.vue", component),
+                ("src/pages/About.vue", component),
+            ]
+            };
+        let plain = "{ \"dependencies\": { \"vue\": \"3\" } }";
+        let (found, _) = leftovers(&files(plain));
+        assert_eq!(found, ["src/parts/Left.vue"]);
+        let (found, _) = leftovers(&files("{ \"devDependencies\": { \"nuxt\": \"4\" } }"));
+        assert!(found.is_empty(), "{found:?}");
+
+        let (found, _) = leftovers(&[
+            ("package.json", "{}"),
+            (
+                "src/App.svelte",
+                "<script>\n  import Used from './Used.svelte';\n</script>\n<Used />\n",
+            ),
+            ("src/Used.svelte", "<p>1</p>\n"),
+            ("src/Left.svelte", "<p>1</p>\n"),
+            ("src/routes/+page.svelte", "<p>1</p>\n"),
+        ]);
+        assert_eq!(found, ["src/Left.svelte"]);
+    }
+
+    #[test]
+    fn files_of_compiled_programs_that_nothing_imports_are_found() {
+        let (files, _) = leftovers(&[
+            ("pubspec.yaml", "name: shop\n"),
+            (
+                "lib/shop.dart",
+                "export 'src/used.dart';\nexport 'package:shop/src/named.dart';\n",
+            ),
+            ("lib/other.dart", "int b() => 1;\n"),
+            ("lib/src/used.dart", "part 'used.g.dart';\nint a() => 1;\n"),
+            ("lib/src/used.g.dart", "part of 'used.dart';\n"),
+            ("lib/src/named.dart", "int c() => 1;\n"),
+            ("lib/src/left.dart", "int d() => 1;\n"),
+            ("test/a_test.dart", "void main() {}\n"),
+        ]);
+        assert_eq!(files, ["lib/src/left.dart"]);
+        let (files, _) = leftovers(&[
+            ("build.zig", "const a = b.path(\"src/start.zig\");\n"),
+            ("src/main.zig", "const used = @import(\"used.zig\");\n"),
+            ("src/root.zig", "pub const a = 1;\n"),
+            ("src/start.zig", "pub const a = 1;\n"),
+            ("src/used.zig", "pub const a = 1;\n"),
+            ("src/left.zig", "pub const a = 1;\n"),
+        ]);
+        assert_eq!(files, ["src/left.zig"]);
     }
 
     #[test]

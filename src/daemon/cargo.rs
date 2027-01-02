@@ -360,7 +360,7 @@ struct RunOutput {
 }
 
 /// Ends Cargo and the compilers it has started, unless they ended on their own.
-struct EndOnDrop(Option<ProcessTree>);
+pub(super) struct EndOnDrop(pub(super) Option<ProcessTree>);
 
 impl Drop for EndOnDrop {
     fn drop(&mut self) {
@@ -599,27 +599,39 @@ impl CargoReport {
     /// `known` contains the changes found by earlier calls for the same request. A build script
     /// may write the same source files in every run, which is only a change the first time.
     pub fn is_outdated(&self, known: &mut HashMap<PathBuf, Option<ContentId>>) -> bool {
-        let since = self
-            .started
-            .checked_sub(CLOCK_TOLERANCE)
-            .unwrap_or(self.started);
-        let is_recent = |path: &Path| {
-            let modified = metadata_on_disk(path).and_then(|found| found.modified().ok());
-            // Those that are gone have changed as well.
-            modified.is_none_or(|modified| modified >= since)
-        };
+        let since = earliest_edit(self.started);
+        let packages = self.broken_packages.iter();
+        let recent = packages.flat_map(|package| recent_files_below(package, since));
+        let recent: Vec<PathBuf> = recent.collect();
         let files = self.sources.paths.iter().chain(&self.manifests);
-        let mut recent: HashSet<PathBuf> = files.filter(|path| is_recent(path)).cloned().collect();
-        for package in &self.broken_packages {
-            recent.extend(recent_files_below(package, since));
-        }
-        let mut is_outdated = false;
-        for path in recent {
-            let content = ContentId::of_file(&path);
-            is_outdated |= known.insert(path, content) != Some(content);
-        }
-        is_outdated
+        changed_since(files.chain(&recent), self.started, known)
     }
+}
+
+/// Returns the earliest time that a file can have if it was edited after `started`.
+fn earliest_edit(started: SystemTime) -> SystemTime {
+    started.checked_sub(CLOCK_TOLERANCE).unwrap_or(started)
+}
+
+/// Returns true if one of `files` was edited since `started`, other than `known` tells already.
+pub(super) fn changed_since<'a>(
+    files: impl Iterator<Item = &'a PathBuf>,
+    started: SystemTime,
+    known: &mut HashMap<PathBuf, Option<ContentId>>,
+) -> bool {
+    let since = earliest_edit(started);
+    let is_recent = |path: &&PathBuf| {
+        let modified = metadata_on_disk(path).and_then(|found| found.modified().ok());
+        // Those that are gone have changed as well.
+        modified.is_none_or(|modified| modified >= since)
+    };
+    let recent: HashSet<&PathBuf> = files.filter(is_recent).collect();
+    let mut is_changed = false;
+    for path in recent {
+        let content = ContentId::of_file(path);
+        is_changed |= known.insert(path.clone(), content) != Some(content);
+    }
+    is_changed
 }
 
 /// Returns the source files and manifests below `package` that were modified after `since`. Which

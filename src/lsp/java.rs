@@ -10,15 +10,19 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tokio::time::timeout;
 
 use crate::daemon::registry::{find_executable_in_dir, ResolvedServer};
+use crate::daemon::root::{is_file_on_disk, is_path_within_root};
 use crate::error::{CallwakeError, Result};
 use crate::lsp::client::LspClient;
 use crate::lsp::data::prepare_data_dir;
 use crate::lsp::diagnostics::DiagnosticItem;
+use crate::lsp::readiness::QueryScope;
 use crate::lsp::untrusted::check_trust;
 use crate::lsp::uri::{display_path, path_to_uri};
 use crate::lsp::verdict::Verdict;
@@ -42,6 +46,17 @@ const LAUNCHER: &str = "org.eclipse.equinox.launcher_";
 /// Notification that tells when the project is loaded, and how that went.
 pub const STATUS_METHOD: &str = "language/status";
 
+/// Notification that makes the server look at a build again, and tell how that went. It loads a
+/// changed one without that, but does not say when it has become broken or is corrected.
+const UPDATE_METHOD: &str = "java/projectConfigurationsUpdate";
+
+/// What is said about a file that the build does not know.
+pub(super) const OUTSIDE_SOURCES: &str =
+    "outside of the source folders of the project, so only its syntax was checked";
+
+/// What is said about a build that is not applied as it is written.
+pub const BUILD_FAILED: &str = "the Gradle or Maven build could not be loaded without errors";
+
 /// Request that returns once all changes are taken into account.
 const BUILD_REQUEST: &str = "java/buildWorkspace";
 
@@ -54,13 +69,101 @@ const REPORT_COMMAND: &str = "java.project.refreshDiagnostics";
 /// Reported in place of the numbers of the compiler.
 const SYNTAX_CODE: &str = "syntax";
 
+/// Returns true for files that say how a project is built with Gradle or Maven.
+pub fn is_build_file(path: &Path) -> bool {
+    const ENDS: [&str; 3] = [".gradle", ".gradle.kts", ".versions.toml"];
+    const NAMES: [&str; 3] = ["pom.xml", "gradle.properties", "gradle-wrapper.properties"];
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    NAMES.contains(&&*name) || ENDS.iter().any(|end| name.ends_with(end))
+}
+
+/// Returns true for a message in the log about a build with Gradle that is broken, such as
+/// `Synchronize project shop failed due to an error connecting to the Gradle build.`
+pub fn has_failed_to_load(message: &str) -> bool {
+    message.contains("Synchronize ") && message.contains(" failed due to ")
+}
+
+/// Returns true for a message in the log about loading a build for an [`UPDATE_METHOD`] that ended
+/// without a status.
+pub fn has_given_up(message: &str) -> bool {
+    message.contains("An internal error occurred during: \"Updating project configurations\"")
+}
+
+/// Every [`UPDATE_METHOD`] that was sent, and how loading the build went.
+///
+/// The server does one after another, and answers each of them, but does not say which one it means.
+#[derive(Debug, Clone, Default)]
+pub struct BuildUpdates {
+    unanswered: u32,
+    /// It said that the build could not be loaded, and has yet to answer.
+    has_failed: bool,
+}
+
+impl BuildUpdates {
+    pub fn note_sent(&mut self) {
+        self.unanswered += 1;
+    }
+
+    /// Notes a message as in [`has_failed_to_load`]. Returns false if an answer will follow.
+    pub fn note_failure(&mut self) -> bool {
+        self.has_failed = true;
+        self.unanswered == 0
+    }
+
+    /// Returns whether the build was loaded without errors, or `None` if that is about a state from
+    /// before the latest change.
+    pub fn on_answer(&mut self, is_ok: bool) -> Option<bool> {
+        let has_failed = std::mem::take(&mut self.has_failed);
+        self.unanswered = self.unanswered.saturating_sub(1);
+        (self.unanswered == 0).then_some(is_ok && !has_failed)
+    }
+}
+
+/// Returns the files for which the server has to load builds again after `changed` in `root`.
+pub fn builds_to_load<'a>(changed: impl Iterator<Item = &'a Path>, root: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = changed
+        .filter(|path| is_build_file(path))
+        .map(|path| {
+            let is_maven = path.file_name().is_some_and(|name| name == "pom.xml");
+            let all = path.ancestors().skip(1);
+            let mut dirs = all.take_while(|dir| is_path_within_root(dir, root));
+            // A build with Gradle is loaded as a whole.
+            let has_settings = |dir: &&Path| {
+                let names = ["settings.gradle", "settings.gradle.kts"];
+                names.iter().any(|name| dir.join(name).is_file())
+            };
+            let build = (!is_maven).then(|| dirs.find(has_settings).unwrap_or(root));
+            build
+                .and_then(main_build_file)
+                .unwrap_or_else(|| path.to_path_buf())
+        })
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Returns the file that the build of the project in `root` begins with.
+fn main_build_file(root: &Path) -> Option<PathBuf> {
+    const NAMES: [&str; 5] = [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "pom.xml",
+    ];
+    let mut files = NAMES.iter().map(|name| root.join(name));
+    files.find(|file| is_file_on_disk(file))
+}
+
 pub fn initialization_options() -> Value {
     json!({
         "settings": {
             "java": {
                 "autobuild": { "enabled": true },
-                // Otherwise, it asks whether to load a changed build again.
-                "configuration": { "updateBuildConfiguration": "automatic" },
+                // Builds are loaded again at [`UPDATE_METHOD`]. On its own, it does not tell when it
+                // is done with that, and answers the method without having done anything.
+                "configuration": { "updateBuildConfiguration": "disabled" },
                 "import": {
                     "gradle": { "enabled": true },
                     "maven": { "enabled": true },
@@ -283,19 +386,65 @@ pub fn marked_change(uri: &str) -> Option<u64> {
 impl LspClient {
     /// Waits until the server has taken all changes of files into account. Returns false if that
     /// takes longer than `limit`.
+    ///
+    /// Opening a file is no change, so that a directory is only built once for all of its files.
     pub(crate) async fn build_java(&self, limit: Duration) -> Result<bool> {
         let deadline = Instant::now() + limit;
+        // Most of those that wait for a build then need none of their own.
+        let Ok(_turn) = timeout(limit, self.build_turn().lock()).await else {
+            return Ok(false);
+        };
+        let (edits, built) = self.edits_sent_and_built();
+        if edits == built {
+            return Ok(true);
+        }
+        // It starts with the build it knows, and does not say so if that has become broken since.
+        if !self.has_asked_for_build().swap(true, Ordering::SeqCst) {
+            let has_failed = self.progress().config_problem().is_some();
+            if let Some(file) = main_build_file(self.diagnostics_root()).filter(|_| !has_failed) {
+                self.update_java_builds(&[file]).await?;
+            }
+        }
+        if !self.wait_until_loaded(QueryScope::File, deadline).await? {
+            return Ok(false);
+        }
         if !self.await_marked_changes(deadline).await? {
             return Ok(false);
         }
         let left = deadline.saturating_duration_since(Instant::now());
         match self.request_within(BUILD_REQUEST, json!(false), left).await {
-            Ok(status) => Ok(status
-                .as_u64()
-                .is_some_and(|status| BUILD_FINISHED.contains(&status))),
+            Ok(status) => {
+                let status = status.as_u64();
+                let is_built = status.is_some_and(|status| BUILD_FINISHED.contains(&status));
+                if is_built {
+                    self.note_built(edits);
+                }
+                Ok(is_built)
+            }
             Err(CallwakeError::Timeout(_) | CallwakeError::LspRpc { .. }) => Ok(false),
             Err(err) => Err(err),
         }
+    }
+
+    /// Makes the server load the builds with these files again, and counts the project as loading
+    /// until it has told how that went.
+    pub(crate) async fn update_java_builds(&self, files: &[PathBuf]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let mut files = files.to_vec();
+        if self.progress().config_problem().is_some() {
+            // With Maven, a broken module also leaves errors in those that use it.
+            let main = main_build_file(self.diagnostics_root());
+            files.extend(main.filter(|main| !files.contains(main)));
+        }
+        let uris = files.iter().map(|file| path_to_uri(file));
+        let files: Vec<_> = uris
+            .map(|uri| uri.map(|uri| json!({ "uri": uri })))
+            .collect::<Result<_>>()?;
+        self.expect_project_reload();
+        self.notify(UPDATE_METHOD, json!({ "identifiers": files }))
+            .await
     }
 
     /// Asks for the diagnostics of `uri`. Whatever the server reports on its own may be about an
@@ -364,9 +513,7 @@ pub(super) fn take_gap(items: &mut Vec<DiagnosticItem>) -> Option<&'static str> 
     if has("is not on the classpath of project") {
         // Everything that the file imports seems to be missing.
         items.retain(|item| !is_java(item) || item.code.as_deref() == Some(SYNTAX_CODE));
-        return Some(
-            "outside of the source folders of the project, so only its syntax was checked",
-        );
+        return Some(OUTSIDE_SOURCES);
     }
     has("only syntax errors are reported").then_some(
         "the file belongs to no Java project that could be loaded, so only its syntax was checked",
@@ -378,6 +525,61 @@ mod tests {
     use super::*;
     use crate::daemon::registry::{GlobalConfig, ResolutionSource};
     use crate::daemon::trust::WorkspaceTrust;
+
+    #[test]
+    fn a_build_is_loaded_as_a_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for file in [
+            "settings.gradle",
+            "build.gradle",
+            "tools/settings.gradle.kts",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let builds = |changed: &[&str]| -> Vec<PathBuf> {
+            let changed: Vec<_> = changed.iter().map(|file| root.join(file)).collect();
+            builds_to_load(changed.iter().map(PathBuf::as_path), root)
+        };
+        let main = root.join("build.gradle");
+        let changed = [
+            "core/build.gradle",
+            "app/build.gradle",
+            "core/src/Price.java",
+        ];
+        assert_eq!(builds(&changed), std::slice::from_ref(&main));
+        assert_eq!(builds(&["gradle/libs.versions.toml"]), [main]);
+        let tools = root.join("tools/settings.gradle.kts");
+        assert_eq!(builds(&["tools/a/build.gradle.kts"]), [tools]);
+        // With Maven, each module is.
+        let modules = ["a/pom.xml", "b/pom.xml"];
+        assert_eq!(builds(&modules), modules.map(|file| root.join(file)));
+        assert!(builds(&["core/src/Price.java"]).is_empty());
+    }
+
+    #[test]
+    fn files_of_the_build_are_known() {
+        for (name, expected) in [
+            ("build.gradle", true),
+            ("app/settings.gradle.kts", true),
+            ("gradle/libs.versions.toml", true),
+            ("gradle/wrapper/gradle-wrapper.properties", true),
+            ("pom.xml", true),
+            ("Cargo.toml", false),
+            ("src/Gradle.java", false),
+        ] {
+            assert_eq!(is_build_file(Path::new(name)), expected, "{name}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(main_build_file(tmp.path()), None);
+        for name in ["pom.xml", "settings.gradle.kts"] {
+            let file = tmp.path().join(name);
+            fs::write(&file, "").unwrap();
+            assert_eq!(main_build_file(tmp.path()), Some(file));
+        }
+    }
 
     #[test]
     fn only_syntax_errors_of_files_outside_the_project_are_kept() {
@@ -438,6 +640,7 @@ mod tests {
             path_env: Some(std::env::join_paths(bins).unwrap()),
             environment: Vec::new(),
             trust: None,
+            custom: None,
         }
     }
 
@@ -521,7 +724,17 @@ mod tests {
     fn builds_of_other_languages_only_run_in_trusted_projects() {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
-        for id in ["roslyn-language-server", "csharp-ls", "kotlin-lsp"] {
+        for id in [
+            "roslyn-language-server",
+            "csharp-ls",
+            "kotlin-lsp",
+            "expert",
+            "sourcekit-lsp",
+            "metals",
+            "zls",
+            "ruby-lsp",
+            "sorbet",
+        ] {
             let mut server = server(tmp.path(), &[]);
             server.preset_id = id.to_string();
             server.executable = tmp.path().join(id);

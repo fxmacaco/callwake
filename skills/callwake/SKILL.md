@@ -1,8 +1,8 @@
 ---
 name: callwake
-description: Errors, references, callers, types and outlines from a warm language server, safe rename, move and delete, corrected imports, and only the affected tests. Use after editing TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, C#, C or C++ code, before a commit or a change of something that others use, and before reading a large source file.
+description: Errors, references, callers, types and outlines from a warm language server, safe rename, move and delete, corrected imports, and only the affected tests. Use after editing TypeScript, JavaScript, Vue, Svelte, Python, Rust, Go, Java, Kotlin, Scala, C#, C, C++, Swift, PHP, Ruby, Dart, Elixir, Lua, Luau, Zig, Bash or PowerShell code, before a commit or a change of something that others use, and before reading a large source file.
 license: MIT
-compatibility: Requires the callwake binary and an installed language server for the project's language (vtsls, tsc of TypeScript 7, typescript-language-server, basedpyright, pyright, rust-analyzer, gopls, jdtls, kotlin-lsp, roslyn-language-server or clangd).
+compatibility: Requires the callwake binary and a language server for the project's language. `callwake doctor` shows what is missing.
 metadata:
   repository: https://github.com/fxmacaco/callwake
 ---
@@ -57,6 +57,7 @@ Exit codes: 0 complete, 1 error, failed tests or nothing changed, 2 invalid argu
 ## Good to know
 
 - After an edit in Claude Code, a line that starts with `[callwake]` may already have the result. There is no need to check the file again unless it says `partial`, `stale` or `unavailable`. `[callwake] Not finished yet` lists errors that are left: fix them, or tell the user why not.
-- Running tests, Java, Kotlin, C#, and servers that come with a project need the project in `trusted_workspaces`. That is the decision of the user: ask, and do not edit the configuration yourself.
+- A `[note: …]` below a clean result names what was not looked for, such as types in Ruby without Sorbet.
+- Running tests, servers that run the build of a project (Java, Kotlin, Scala, C#, Swift, Zig, Elixir, Ruby) and those that come with it need the project in `trusted_workspaces`. That is the decision of the user: ask, and do not edit the configuration yourself.
 - If a language server is missing, ask the user to run `callwake setup`.
 - `callwake install --print-config json` prints the configuration for an MCP client.

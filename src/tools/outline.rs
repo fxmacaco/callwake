@@ -4,10 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
+use crate::daemon::languages::Language;
 use crate::error::Result;
+use crate::lsp::symbols::{bare_name, is_name_in};
 use crate::tools::{
-    ask_for_all, confine_to_current_workspace, finish_report, format_uri_display, is_indexing,
-    ToolBackend,
+    ask_at_once, confine_to_current_workspace, finish_report, format_uri_display, is_indexing,
+    note_start, ToolBackend, PARALLEL_REQUESTS, PARALLEL_WAITS,
 };
 
 /// Hard cap on returned symbols, so that generated or very large files stay compact.
@@ -27,27 +29,41 @@ pub struct OutlineSymbol {
     /// 1-based line of the name, which comes after documentation and attributes.
     #[serde(skip)]
     pub name_line: u32,
+    #[serde(skip)]
+    pub word: Word,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<OutlineSymbol>,
 }
 
-impl OutlineSymbol {
-    /// Returns the name without what some servers add to it: `match` for `(*Router).match`,
-    /// `Router::match` and `match(String)`.
-    pub fn bare_name(&self) -> &str {
-        let name = self.name.trim_matches(['"', '\'', '`']);
-        let method = name
-            .strip_prefix('(')
-            .and_then(|rest| rest.split_once(")."));
-        if let Some((_, method)) = method {
-            return method;
+/// What other code calls a symbol.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Word {
+    text: String,
+    is_name: bool,
+}
+
+impl Word {
+    /// Returns the word for what a server calls `name`, and whose kind is called `kind`.
+    pub fn of(name: &str, kind: &str, language: Language) -> Self {
+        let is_module = matches!(kind, "mod" | "namespace" | "pkg");
+        let text = bare_name(name, is_module, language).to_string();
+        Self {
+            is_name: is_name_in(&text, language),
+            text,
         }
-        let name = match name.find('(') {
-            // What is passed to a function has a made-up name, such as `get('/') callback`.
-            Some(at) if !name.ends_with("callback") => &name[..at],
-            _ => name,
-        };
-        name.rsplit("::").next().unwrap_or(name).trim()
+    }
+}
+
+impl OutlineSymbol {
+    /// Returns the word by which other code knows it: `match` for `(*Router).match`, `Router::match`
+    /// and `match(String)`.
+    pub fn bare_name(&self) -> &str {
+        &self.word.text
+    }
+
+    /// Returns true unless there is only a text about it, as for callbacks.
+    pub fn has_name(&self) -> bool {
+        self.word.is_name
     }
 
     /// Returns true for what consists of code that runs when it is called.
@@ -86,27 +102,26 @@ impl OutlineSymbol {
     }
 }
 
-/// Returns true if `name` is an identifier, which nearly every language spells like that.
-pub(crate) fn is_name(name: &str) -> bool {
-    let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '~');
-    !name.is_empty() && name.chars().all(is_part)
-}
-
 /// The symbols of a file, and whether its server was still loading.
 pub(crate) type FileSymbols = (Vec<OutlineSymbol>, bool);
 
-/// Returns the symbols of `file`, which has to be in `workspace_root`.
+/// Returns the symbols of `file`, which has to be in `workspace_root`. For `started`, see
+/// [`note_start`].
 pub(crate) async fn symbols_of(
     backend: &ToolBackend,
     file: &Path,
     workspace_root: &Path,
+    started: Option<Instant>,
 ) -> Result<FileSymbols> {
-    let params = json!({
+    let mut params = json!({
         "file": file.display().to_string(),
         "workspace_root": workspace_root.display().to_string()
     });
+    if let Some(started) = started {
+        note_start(&mut params, started);
+    }
     let response = backend.request("lsp/outline", params, true).await?;
-    let symbols = parse_document_symbols(&response["symbols"]);
+    let symbols = parse_document_symbols(&response["symbols"], Language::from_path(file)?);
     Ok((symbols, is_indexing(&response)))
 }
 
@@ -118,8 +133,15 @@ pub(crate) async fn symbols_of_all(
     workspace_root: &Path,
     deadline: Instant,
 ) -> Vec<Option<Result<FileSymbols>>> {
-    let ask = |index: usize| symbols_of(backend, &files[index], workspace_root);
-    ask_for_all(files.len(), deadline, ask).await
+    let started = Some(Instant::now());
+    let ask = |index: usize| symbols_of(backend, &files[index], workspace_root, started);
+    let is_svelte =
+        |file: &PathBuf| Language::from_path(file).is_ok_and(|of| of == Language::Svelte);
+    let parallel = match files.iter().any(is_svelte) {
+        true => PARALLEL_WAITS,
+        false => PARALLEL_REQUESTS,
+    };
+    ask_at_once(parallel, files.len(), deadline, ask).await
 }
 
 /// Compact file outline returned by `callwake outline` and MCP `outline`.
@@ -161,7 +183,7 @@ pub async fn execute_outline(backend: &ToolBackend, file: &Path) -> Result<Outli
         .unwrap_or_default()
         .to_string();
     let path = format_uri_display(&uri, cwd.as_deref());
-    let symbols = parse_document_symbols(resp.get("symbols").unwrap_or(&Value::Null));
+    let symbols = parse_document_symbols(&resp["symbols"], Language::from_path(&abs)?);
     Ok(OutlineSummary {
         indexing: is_indexing(&resp),
         ..summarize_outline(uri, path, symbols, MAX_OUTLINE_SYMBOLS)
@@ -234,15 +256,15 @@ fn truncate_level(symbols: &mut Vec<OutlineSymbol>, depth: usize, remaining: &mu
     }
 }
 
-/// Parses either hierarchical `DocumentSymbol[]` or flat `SymbolInformation[]`.
-pub fn parse_document_symbols(raw: &Value) -> Vec<OutlineSymbol> {
-    let Some(arr) = raw.as_array() else {
-        return Vec::new();
-    };
-    arr.iter().filter_map(parse_symbol_entry).collect()
+/// Parses either hierarchical `DocumentSymbol[]` or flat `SymbolInformation[]` for a file in
+/// `language`.
+pub fn parse_document_symbols(raw: &Value, language: Language) -> Vec<OutlineSymbol> {
+    let all = raw.as_array().into_iter().flatten();
+    all.filter_map(|entry| parse_symbol_entry(entry, language))
+        .collect()
 }
 
-fn parse_symbol_entry(val: &Value) -> Option<OutlineSymbol> {
+fn parse_symbol_entry(val: &Value, language: Language) -> Option<OutlineSymbol> {
     let name = val.get("name")?.as_str()?.to_string();
     let kind_num = val.get("kind").and_then(Value::as_u64).unwrap_or(0);
     let kind = symbol_kind_label(kind_num).to_string();
@@ -274,20 +296,15 @@ fn parse_symbol_entry(val: &Value) -> Option<OutlineSymbol> {
         .and_then(Value::as_u64)
         .map_or(start_line, |line| line as u32 + 1);
 
-    let children = val
-        .get("children")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(parse_symbol_entry).collect())
-        .unwrap_or_default();
-
     Some(OutlineSymbol {
+        word: Word::of(&name, &kind, language),
         name,
         kind,
         detail,
         start_line,
         end_line,
         name_line,
-        children,
+        children: parse_document_symbols(&val["children"], language),
     })
 }
 
@@ -377,7 +394,10 @@ mod tests {
             }]
         }]);
 
-        let summary = summarize(parse_document_symbols(&raw), MAX_OUTLINE_SYMBOLS);
+        let summary = summarize(
+            parse_document_symbols(&raw, Language::Rust),
+            MAX_OUTLINE_SYMBOLS,
+        );
         let text = format_outline_text(&summary);
         assert!(text.contains("struct Server (L10-L25)"));
         assert!(text.contains("  method start (L13-L19)"));
@@ -396,6 +416,7 @@ mod tests {
 
     fn symbol(name: &str, children: Vec<OutlineSymbol>) -> OutlineSymbol {
         OutlineSymbol {
+            word: Word::of(name, "class", Language::Rust),
             name: name.to_string(),
             kind: "class".to_string(),
             detail: None,
@@ -403,20 +424,6 @@ mod tests {
             end_line: 1,
             name_line: 1,
             children,
-        }
-    }
-
-    #[test]
-    fn names_are_freed_from_what_servers_add() {
-        for (name, bare) in [
-            ("total", "total"),
-            ("(*Router).Match", "Match"),
-            ("total(int, String)", "total"),
-            ("shop::Cart::total", "total"),
-            ("'content-type'", "content-type"),
-            ("app.get('/') callback", "app.get('/') callback"),
-        ] {
-            assert_eq!(symbol(name, Vec::new()).bare_name(), bare);
         }
     }
 

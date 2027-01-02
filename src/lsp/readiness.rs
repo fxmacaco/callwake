@@ -15,7 +15,12 @@ use tokio::time::timeout;
 
 use crate::error::{CallwakeError, Result};
 use crate::lsp::client::LspClient;
-use crate::lsp::csharp;
+use crate::lsp::components::SCRIPTS_DOCUMENT;
+use crate::lsp::csharp::FailedProjects;
+use crate::lsp::elixir::{index_news, IndexNews};
+use crate::lsp::java::BuildUpdates;
+use crate::lsp::profile::Profile;
+use crate::lsp::{bash, csharp, java, kotlin, scala};
 
 /// Notification of `rust-analyzer` telling whether it has work left, sent to clients that
 /// ask for it with [`SERVER_STATUS_CAPABILITY`].
@@ -54,6 +59,10 @@ const ANNOUNCED_TOKEN_LIMIT: Duration = Duration::from_secs(1);
 /// Upper bound on sleeping between two looks at the state, which also changes by the passing
 /// of the limits above.
 const RECHECK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long an index may take to be brought up to date if there is no progress about it. If nothing
+/// is said after that, nothing will be.
+const INDEX_REFRESH_LIMIT: Duration = Duration::from_secs(10);
 
 /// Requests repeated because the project was loading while the server answered.
 const MAX_ATTEMPTS: usize = 4;
@@ -100,27 +109,33 @@ pub enum ReadinessSignal {
     /// `clangd`: none for single files, because it takes each on its own and reports on every
     /// version of it. Progress tells when it knows where symbols are used.
     EveryVersion,
+    /// Several servers: none. They answer a request for the diagnostics of a file once they know
+    /// all of them, whatever else there is to do. Progress tells when they know where symbols are
+    /// used.
+    FinalPulls,
+    /// `bash-language-server`: a message in the log once it has read all scripts, and knows where
+    /// symbols are used. Its reports are not needed.
+    ScriptScan,
+    /// Dart: the answer to a request, see [`crate::lsp::dart`].
+    AnalysisRequest,
+    /// Expert: a report on a document made for that, see [`crate::lsp::elixir`].
+    BuildOnSave,
+    /// Metals: a log message once the build is imported, and after that the answer to a command
+    /// that compiles everything, see [`crate::lsp::scala`].
+    CompileRequest,
+    /// `sourcekit-lsp`: the answer to a request, see [`crate::lsp::swift`].
+    IndexRequest,
+    /// Sorbet: a notification that comes back once everything before it was handled, see
+    /// [`crate::lsp::ruby`].
+    Fence,
     /// Everything else: ready unless some progress is reported.
     #[default]
     ProgressOnly,
 }
 
-impl ReadinessSignal {
-    /// Returns the signal of the built-in server preset `id`.
-    pub fn for_preset(id: Option<&str>) -> Self {
-        match id {
-            Some("rust-analyzer") => Self::ServerStatus,
-            Some("pyright" | "basedpyright") => Self::SourceScan,
-            Some("vtsls" | "typescript-language-server") => Self::ProjectLoad,
-            Some("tsc") => Self::OnDemand,
-            Some("jdtls") => Self::ServiceReady,
-            Some("roslyn-language-server") => Self::ProjectsLoaded,
-            Some("clangd") => Self::EveryVersion,
-            Some("kotlin-lsp") => Self::WorkspaceImport,
-            _ => Self::ProgressOnly,
-        }
-    }
-}
+/// `gopls` shows what keeps it from loading the packages of a project as work that goes on until
+/// that is corrected.
+const LOAD_FAILURE: &str = "Error loading workspace";
 
 /// How much of the project a request depends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,9 +165,52 @@ pub struct ProgressTracker {
     config_problem: ConfigProblem,
     /// See [`ReadinessSignal::WorkspaceImport`].
     import_problem: Option<String>,
+    /// A build was imported at least once without problems.
+    has_imported: bool,
     import_token: Option<String>,
     /// When the server was last told about something that makes it load a project again.
     reload_asked_at: Option<Instant>,
+    build_updates: BuildUpdates,
+    /// See [`Profile::loading`].
+    loading: Option<&'static [&'static str]>,
+    /// See [`ReadinessSignal::BuildOnSave`].
+    index: IndexRefresh,
+    /// Tokens of the compilations that are going on, see [`ReadinessSignal::CompileRequest`].
+    compilations: HashSet<String>,
+    /// See [`kotlin::has_lost_connection`].
+    has_lost_connection: bool,
+    failed_projects: FailedProjects,
+    /// The server says that it could not load the project.
+    is_without_project: bool,
+    /// Token of the work that stands for a project which cannot be loaded, and when it began. See
+    /// [`LOAD_FAILURE`].
+    load_failure: Option<(String, Instant)>,
+}
+
+/// Work on an index that is started again and again, as far as the log tells about it.
+#[derive(Debug, Clone, Copy, Default)]
+struct IndexRefresh {
+    running_since: Option<Instant>,
+    /// It has to be done once more, because something was changed in the meantime.
+    is_pending: bool,
+}
+
+impl IndexRefresh {
+    fn note(&mut self, news: IndexNews) {
+        let now = Some(Instant::now());
+        match news {
+            IndexNews::Outdated if self.running_since.is_some() => self.is_pending = true,
+            IndexNews::Outdated => self.running_since = now,
+            IndexNews::Refreshed => {
+                self.running_since = now.filter(|_| std::mem::take(&mut self.is_pending));
+            }
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running_since
+            .is_some_and(|since| since.elapsed() < INDEX_REFRESH_LIMIT)
+    }
 }
 
 /// Complaint of Pyright about its configuration, which it then ignores in part or as a whole.
@@ -186,9 +244,10 @@ impl ConfigProblem {
 }
 
 impl ProgressTracker {
-    pub fn new(signal: ReadinessSignal) -> Self {
+    pub fn new(profile: &Profile) -> Self {
         Self {
-            signal,
+            signal: profile.signal,
+            loading: profile.loading,
             ..Self::default()
         }
     }
@@ -215,17 +274,21 @@ impl ProgressTracker {
             return !quiescent;
         }
         let limit = match self.signal {
-            ReadinessSignal::ServiceReady | ReadinessSignal::ProjectsLoaded => MISSING_IMPORT_LIMIT,
+            ReadinessSignal::ServiceReady
+            | ReadinessSignal::ProjectsLoaded
+            | ReadinessSignal::CompileRequest => MISSING_IMPORT_LIMIT,
             _ => MISSING_SIGNAL_LIMIT,
         };
         let missing_signal =
             !self.loaded_once && self.initialized_at.is_none_or(|at| at.elapsed() < limit);
         match self.signal {
             // Single files are analyzed without knowing about the others.
-            ReadinessSignal::SourceScan => scope == QueryScope::Project && missing_signal,
-            ReadinessSignal::ServerStatus | ReadinessSignal::ProjectLoad => {
-                missing_signal || self.has_running_work()
+            ReadinessSignal::SourceScan | ReadinessSignal::ScriptScan => {
+                scope == QueryScope::Project && missing_signal
             }
+            ReadinessSignal::ServerStatus
+            | ReadinessSignal::ProjectLoad
+            | ReadinessSignal::CompileRequest => missing_signal || self.has_running_work(),
             ReadinessSignal::ProjectsLoaded => {
                 let asked_at = self.reload_asked_at;
                 missing_signal
@@ -239,9 +302,18 @@ impl ProgressTracker {
                     || self.import_token.is_some()
                     || asked_at.is_some_and(|at| at.elapsed() < IMPORT_BEGIN_LIMIT)
             }
-            ReadinessSignal::ServiceReady => missing_signal,
-            ReadinessSignal::OnDemand => false,
-            ReadinessSignal::EveryVersion => {
+            ReadinessSignal::ServiceReady => {
+                let asked_at = self.reload_asked_at;
+                missing_signal || asked_at.is_some_and(|at| at.elapsed() < MISSING_IMPORT_LIMIT)
+            }
+            // The others are asked, and wait on their own.
+            ReadinessSignal::OnDemand
+            | ReadinessSignal::AnalysisRequest
+            | ReadinessSignal::IndexRequest
+            | ReadinessSignal::Fence => false,
+            ReadinessSignal::EveryVersion
+            | ReadinessSignal::FinalPulls
+            | ReadinessSignal::BuildOnSave => {
                 scope == QueryScope::Project && self.has_running_work()
             }
             ReadinessSignal::ProgressOnly => self.has_running_work(),
@@ -252,6 +324,7 @@ impl ProgressTracker {
     pub fn has_running_work(&self) -> bool {
         self.quiescent == Some(false)
             || (self.tracks_progress() && self.has_open_tokens(ANNOUNCED_TOKEN_LIMIT))
+            || self.index.is_running()
     }
 
     /// Returns true while Pyright or one of its forks still has open files to analyze.
@@ -272,6 +345,16 @@ impl ProgressTracker {
                 .announced_tokens
                 .values()
                 .any(|at| at.elapsed() < announced_limit)
+    }
+
+    /// Returns true while the server compiles, or may be about to, no matter who asked for it.
+    pub fn is_compiling(&self) -> bool {
+        !self.compilations.is_empty() || self.has_open_tokens(ANNOUNCED_TOKEN_LIMIT)
+    }
+
+    /// Returns true if the build could not be imported for a reason that may be gone by now.
+    pub fn has_lost_connection(&self) -> bool {
+        self.has_lost_connection && self.import_problem.is_some()
     }
 
     /// Returns true once the server has reported any background work.
@@ -300,6 +383,30 @@ impl ProgressTracker {
         self.config_problem.message.as_deref()
     }
 
+    /// Returns true if there is a project that the server could not load, so that it does not know
+    /// all uses of anything.
+    fn lacks_a_project(&self) -> bool {
+        self.is_without_project || self.load_failure.is_some() || !self.failed_projects.is_empty()
+    }
+
+    /// Projects of a solution in C# that the server could not load.
+    pub fn failed_projects(&self) -> &FailedProjects {
+        &self.failed_projects
+    }
+
+    /// Returns true if no build could be imported so far. `kotlin-lsp` does not notice then that one
+    /// is corrected.
+    pub fn has_nothing_imported(&self) -> bool {
+        self.import_problem.is_some() && !self.has_imported
+    }
+
+    /// Returns what keeps the server from loading the project, and since when. It goes on trying
+    /// for every file.
+    pub fn load_failure(&self) -> Option<(&str, Instant)> {
+        let (_, since) = self.load_failure.as_ref()?;
+        Some((self.config_problem()?, *since))
+    }
+
     /// Returns why the server knows nothing about the project, or not enough.
     pub fn import_problem(&self) -> Option<&str> {
         self.import_problem.as_deref()
@@ -319,14 +426,63 @@ impl ProgressTracker {
 
     /// Records a `window/workDoneProgress/create` request.
     pub fn on_progress_created(&mut self, token: String) {
+        if !self.is_about_loading(&token) {
+            return;
+        }
         self.announced_tokens.insert(token, Instant::now());
         if self.tracks_progress() {
             self.note_loading_progress();
         }
     }
 
+    /// Processes the `value` of a `$/progress` notification about a [`LOAD_FAILURE`]. Returns false
+    /// for anything else.
+    pub fn on_load_failure(&mut self, token: &str, value: &Value) -> bool {
+        let is_known = self
+            .load_failure
+            .as_ref()
+            .is_some_and(|(own, _)| own == token);
+        if value["title"] == LOAD_FAILURE {
+            // Its announcement counted as loading.
+            self.announced_tokens.remove(token);
+            self.load_failure = Some((token.to_string(), Instant::now()));
+            self.seen_progress = true;
+        } else if !is_known {
+            return false;
+        }
+        if value["kind"] == "end" {
+            self.load_failure = None;
+            self.config_problem.message = None;
+            self.settle();
+        } else if let Some(line) = value["message"]
+            .as_str()
+            .and_then(|text| text.lines().next())
+        {
+            self.config_problem.message = Some(line.trim().to_string());
+        }
+        self.generation += 1;
+        true
+    }
+
     /// Processes a `$/progress` notification payload. Only `begin` has a `title`.
     pub fn on_progress(&mut self, token: String, kind: &str, title: &str) {
+        if !self.is_about_loading(&token) {
+            return;
+        }
+        if kind == "end" && self.compilations.remove(&token) {
+            return;
+        }
+        let is_scala = self.signal == ReadinessSignal::CompileRequest;
+        if title.contains(SCRIPTS_DOCUMENT) || (is_scala && scala::is_own_work(title)) {
+            if is_scala && scala::is_compilation(title) {
+                self.compilations.insert(token.clone());
+            }
+            // Its announcement counted as loading.
+            if self.announced_tokens.remove(&token).is_some() && self.tracks_progress() {
+                self.generation -= 1;
+            }
+            return;
+        }
         if !self.tracks_progress() {
             self.announced_tokens.remove(&token);
             // Unlike single requests, the analysis of open files has no title.
@@ -351,7 +507,8 @@ impl ProgressTracker {
             }
         }
         match kind {
-            "begin" | "report" => {
+            // No other kind, because a last `report` may come after the `end`.
+            "begin" => {
                 self.seen_progress = true;
                 self.announced_tokens.remove(&token);
                 if self.active_tokens.insert(token) {
@@ -362,8 +519,11 @@ impl ProgressTracker {
                 self.announced_tokens.remove(&token);
                 if self.active_tokens.remove(&token) {
                     self.note_loading_progress();
-                    let is_import = self.signal == ReadinessSignal::WorkspaceImport;
-                    if self.active_tokens.is_empty() && !is_import {
+                    let has_own_end = matches!(
+                        self.signal,
+                        ReadinessSignal::WorkspaceImport | ReadinessSignal::CompileRequest
+                    );
+                    if self.active_tokens.is_empty() && !has_own_end {
                         self.settle();
                         if self.signal == ReadinessSignal::ProjectLoad {
                             self.loaded_once = true;
@@ -381,6 +541,8 @@ impl ProgressTracker {
             return;
         };
         self.seen_progress = true;
+        // `rust-analyzer` finds no uses of anything then.
+        self.is_without_project = params["health"] == "error";
         if self.quiescent.replace(quiescent) == Some(quiescent) {
             return;
         }
@@ -393,8 +555,16 @@ impl ProgressTracker {
 
     /// See [`crate::lsp::client::LspClient::expect_project_reload`].
     pub fn expect_reload(&mut self) {
-        let signal = self.signal;
-        if signal == ReadinessSignal::ProjectsLoaded || signal == ReadinessSignal::WorkspaceImport {
+        if matches!(
+            self.signal,
+            ReadinessSignal::ProjectsLoaded
+                | ReadinessSignal::WorkspaceImport
+                | ReadinessSignal::ServiceReady
+        ) {
+            if self.reload_asked_at.is_none() {
+                self.build_updates = BuildUpdates::default();
+            }
+            self.build_updates.note_sent();
             self.reload_asked_at = Some(Instant::now());
             self.generation += 1;
         }
@@ -404,7 +574,50 @@ impl ProgressTracker {
     /// `window/logMessage` text. Returns true if the message was about it.
     pub fn on_log_message(&mut self, is_error: bool, message: &str) -> bool {
         if self.signal == ReadinessSignal::ProjectsLoaded {
+            self.failed_projects.note(is_error, message);
             return self.on_reload_message(message);
+        }
+        if self.signal == ReadinessSignal::ProgressOnly {
+            self.failed_projects.note(is_error, message);
+            return false;
+        }
+        if self.signal == ReadinessSignal::ServiceReady {
+            if java::has_given_up(message) {
+                self.on_java_build(false);
+            } else if java::has_failed_to_load(message) && self.build_updates.note_failure() {
+                self.config_problem.message = Some(java::BUILD_FAILED.to_string());
+                self.generation += 1;
+            }
+            return false;
+        }
+        if self.signal == ReadinessSignal::ScriptScan && bash::has_read_scripts(message) {
+            self.loaded_once = true;
+            self.generation += 1;
+            return true;
+        }
+        if self.signal == ReadinessSignal::BuildOnSave {
+            let Some(news) = index_news(message) else {
+                return false;
+            };
+            self.index.note(news);
+            self.generation += 1;
+            return true;
+        }
+        if self.signal == ReadinessSignal::WorkspaceImport {
+            self.has_lost_connection |= kotlin::has_lost_connection(message);
+            return false;
+        }
+        if self.signal == ReadinessSignal::CompileRequest {
+            let Some(news) = scala::import_news(message) else {
+                return false;
+            };
+            if let scala::ImportNews::Failed(problem) = news {
+                self.import_problem = Some(problem.to_string());
+            }
+            self.loaded_once = true;
+            self.generation += 1;
+            self.settle();
+            return true;
         }
         if self.signal != ReadinessSignal::SourceScan {
             return false;
@@ -445,13 +658,17 @@ impl ProgressTracker {
                 self.generation += 1;
                 self.settle();
             }
-            Some("ProjectStatus") => {
-                let has_failed = params["message"] != "OK";
-                self.config_problem.message = has_failed.then(|| {
-                    "the Gradle or Maven build could not be loaded without errors".to_string()
-                });
-            }
+            Some("ProjectStatus") => self.on_java_build(params["message"] == "OK"),
             _ => {}
+        }
+    }
+
+    /// Processes the end of loading a build in Java.
+    fn on_java_build(&mut self, is_ok: bool) {
+        if let Some(is_ok) = self.build_updates.on_answer(is_ok) {
+            self.reload_asked_at = None;
+            self.generation += 1;
+            self.config_problem.message = (!is_ok).then(|| java::BUILD_FAILED.to_string());
         }
     }
 
@@ -463,12 +680,14 @@ impl ProgressTracker {
         }
         self.import_token = None;
         let failed = folders.iter().find(|folder| folder["status"] != "SUCCESS");
+        self.has_lost_connection &= failed.is_some();
+        self.has_imported |= failed.is_none();
         self.import_problem = failed.map(|folder| {
             let has_none = folder["message"] == "noBuildSystemFound";
             let problem = if has_none {
                 NO_BUILD
             } else {
-                "the Gradle or Maven build could not be loaded without errors"
+                java::BUILD_FAILED
             };
             problem.to_string()
         });
@@ -493,6 +712,11 @@ impl ProgressTracker {
             self.loaded_once = true;
             self.generation += 1;
         }
+    }
+
+    fn is_about_loading(&self, token: &str) -> bool {
+        self.loading
+            .is_none_or(|starts| starts.iter().any(|start| token.starts_with(start)))
     }
 
     fn tracks_progress(&self) -> bool {
@@ -547,10 +771,20 @@ impl LspClient {
     /// Waits until the project is loaded as far as `scope` needs it. Returns false when
     /// `deadline` passes first. Does not wait at all on a loaded server.
     pub async fn wait_until_loaded(&self, scope: QueryScope, deadline: Instant) -> Result<bool> {
+        self.wait_while(|progress| progress.is_loading(scope), deadline)
+            .await
+    }
+
+    /// Waits as long as the server `is_busy`, and returns false when `deadline` passes first.
+    pub(super) async fn wait_while(
+        &self,
+        is_busy: impl Fn(&ProgressTracker) -> bool,
+        deadline: Instant,
+    ) -> Result<bool> {
         let mut activity = self.subscribe_activity();
         loop {
             activity.borrow_and_update();
-            if !self.progress().is_loading(scope) {
+            if !is_busy(&self.progress()) {
                 return Ok(true);
             }
             if !self.is_alive() {
@@ -580,6 +814,10 @@ impl LspClient {
     where
         F: Future<Output = Result<Value>>,
     {
+        self.check_connection()?;
+        if let (QueryScope::Project, Some(problem)) = (scope, self.index_problem()) {
+            return Err(CallwakeError::Config(problem.to_string()));
+        }
         let deadline = Instant::now() + limit;
         let mut attempt = 0;
         // Only one server needs to be asked for it.
@@ -606,10 +844,23 @@ impl LspClient {
                 ReadinessSignal::WorkspaceImport => {
                     is_built = self.settle_kotlin(deadline).await?;
                 }
+                ReadinessSignal::AnalysisRequest => is_built = self.settle_dart(deadline).await?,
+                ReadinessSignal::BuildOnSave => {
+                    is_built = self.pass_fence(deadline).await?
+                        && self.wait_until_loaded(scope, deadline).await?;
+                }
+                ReadinessSignal::CompileRequest => is_built = self.compile_scala(deadline).await?,
+                ReadinessSignal::IndexRequest => is_built = self.settle_swift(deadline).await?,
+                ReadinessSignal::Fence => is_built = self.pass_sorbet_fence(deadline).await?,
                 _ => {}
             }
-            if scope == QueryScope::Project && self.progress().import_problem() == Some(NO_BUILD) {
-                return Err(CallwakeError::Config(NO_BUILD.to_string()));
+            if scope == QueryScope::Project {
+                let problem = self.progress().import_problem().map(str::to_string);
+                let knows_nothing =
+                    |problem: &String| [NO_BUILD, scala::NO_IMPORT].contains(&&**problem);
+                if let Some(problem) = problem.filter(knows_nothing) {
+                    return Err(CallwakeError::Config(problem));
+                }
             }
             let generation = self.progress().generation();
             let answer = ask().await;
@@ -623,7 +874,11 @@ impl LspClient {
                 Ok(value) => {
                     return Ok(LoadedAnswer {
                         value,
-                        indexing: !undisturbed || !is_built || progress.is_loading(scope),
+                        indexing: !undisturbed
+                            || !is_built
+                            || progress.is_loading(scope)
+                            || progress.lacks_a_project()
+                            || self.shown_error().is_some(),
                     })
                 }
             }
@@ -634,13 +889,131 @@ impl LspClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_that_cannot_be_loaded_is_not_waited_for() {
+        let mut gopls = ProgressTracker {
+            initialized_at: Some(Instant::now()),
+            loaded_once: true,
+            ..ProgressTracker::default()
+        };
+        let failure = json!({
+            "kind": "begin",
+            "title": LOAD_FAILURE,
+            "message": "go.mod:1: unknown directive: modul\nmore",
+        });
+        gopls.on_progress_created("7".to_string());
+        assert!(gopls.is_loading(QueryScope::File));
+        assert!(!gopls.on_load_failure("7", &json!({ "kind": "begin", "title": "Setting up" })));
+        assert!(gopls.on_load_failure("7", &failure));
+        assert!(!gopls.is_loading(QueryScope::Project));
+        let expected = Some("go.mod:1: unknown directive: modul");
+        assert_eq!(gopls.config_problem(), expected);
+
+        let report = json!({ "kind": "report", "message": "go.mod:2: unknown directive: goo" });
+        assert!(gopls.on_load_failure("7", &report));
+        let expected = Some("go.mod:2: unknown directive: goo");
+        assert_eq!(gopls.config_problem(), expected);
+        assert!(gopls.on_load_failure("7", &json!({ "kind": "end", "message": "Done." })));
+        assert_eq!(gopls.config_problem(), None);
+        assert!(!gopls.on_load_failure("7", &json!({ "kind": "end" })));
+    }
+
+    #[test]
+    fn compilations_of_metals_are_not_loading() {
+        let mut tracker = ProgressTracker {
+            signal: ReadinessSignal::CompileRequest,
+            loaded_once: true,
+            ..ProgressTracker::default()
+        };
+        let token = || "a".to_string();
+        tracker.on_progress_created(token());
+        assert!(tracker.is_compiling(), "what it is about is not known yet");
+        tracker.on_progress(token(), "begin", "Compiling root");
+        let generation = tracker.generation();
+        assert!(tracker.is_compiling() && !tracker.is_loading(QueryScope::Project));
+        tracker.on_progress(token(), "report", "");
+        assert!(tracker.is_compiling());
+        tracker.on_progress(token(), "end", "");
+        assert!(!tracker.is_compiling() && tracker.generation() == generation);
+        tracker.on_progress(token(), "begin", "Loading presentation compiler");
+        assert!(!tracker.is_compiling());
+    }
+
+    #[test]
+    fn a_lost_connection_is_forgotten_after_an_import() {
+        let mut tracker = ProgressTracker {
+            signal: ReadinessSignal::WorkspaceImport,
+            ..ProgressTracker::default()
+        };
+        let import = |status: &str| serde_json::json!({ "phase": "FINISHED", "folders": [{ "status": status }] });
+        tracker.on_workspace_import(&import("FAILED"));
+        assert!(!tracker.has_lost_connection());
+        let message =
+            "Unable to import a Gradle project: org.gradle.tooling.GradleConnectionException";
+        tracker.on_log_message(true, message);
+        tracker.on_workspace_import(&import("FAILED"));
+        assert!(tracker.has_lost_connection());
+        tracker.on_workspace_import(&import("SUCCESS"));
+        assert!(!tracker.has_lost_connection());
+    }
     use serde_json::json;
 
     fn tracker(preset: &str) -> ProgressTracker {
-        let mut tracker = ProgressTracker::new(ReadinessSignal::for_preset(Some(preset)));
+        let mut tracker = ProgressTracker::new(&Profile::for_preset(Some(preset)));
         assert_eq!(tracker.state(), ServerReadiness::Cold);
         tracker.on_initialized(false);
         tracker
+    }
+
+    #[test]
+    fn progress_of_single_requests_is_not_loading() {
+        let mut php = tracker("phpantom");
+        for token in ["phpantom/references/4", "phpantom/workspace-diagnostics/5"] {
+            php.on_progress_created(token.to_string());
+            php.on_progress(token.to_string(), "begin", "PHPantom: References");
+        }
+        assert_eq!(loading(&php), [false, false]);
+        assert_eq!(php.generation(), 0);
+        php.on_progress("phpantom/indexing/0".to_string(), "begin", "Indexing");
+        assert_eq!(loading(&php), [false, true]);
+        php.on_progress("phpantom/indexing/0".to_string(), "end", "");
+        assert_eq!(loading(&php), [false, false]);
+
+        let mut vtsls = tracker("vtsls");
+        vtsls.on_progress_created("a".to_string());
+        assert_eq!(vtsls.generation(), 1);
+        let title = format!("Analyzing '{SCRIPTS_DOCUMENT}-1' and its dependencies");
+        vtsls.on_progress("a".to_string(), "begin", &title);
+        vtsls.on_progress("a".to_string(), "end", "");
+        assert_eq!(vtsls.generation(), 0);
+
+        // These load everything before they answer.
+        for preset in ["lua-language-server", "dart"] {
+            let mut server = tracker(preset);
+            server.on_progress("1".to_string(), "begin", "Processing references");
+            assert_eq!(loading(&server), [false, false], "{preset}");
+            assert_eq!(server.generation(), 0);
+        }
+    }
+
+    #[test]
+    fn index_of_elixir_is_refreshed_after_each_build() {
+        let mut expert = tracker("expert");
+        let (built, refreshed) = ("Compiled shop in 20 ms", "Index refresh finished");
+        for (message, is_refreshing) in [
+            (built, true),
+            (refreshed, false),
+            (built, true),
+            // The project was built again before the index was done.
+            (built, true),
+            ("Opened file:///a.ex", true),
+            (refreshed, true),
+            (refreshed, false),
+        ] {
+            expert.on_log_message(false, message);
+            assert_eq!(loading(&expert), [false, is_refreshing], "{message}");
+        }
     }
 
     fn loading(tracker: &ProgressTracker) -> [bool; 2] {
@@ -686,7 +1059,7 @@ mod tests {
 
     #[test]
     fn work_reported_before_initialization_ends_counts() {
-        let mut tracker = ProgressTracker::new(ReadinessSignal::ProgressOnly);
+        let mut tracker = ProgressTracker::new(&Profile::default());
         tracker.on_progress("early".to_string(), "begin", "Loading");
         assert_eq!(tracker.state(), ServerReadiness::Indexing);
         tracker.on_initialized(false);
@@ -729,6 +1102,12 @@ mod tests {
         // Changed manifests make the server load the project again.
         tracker.on_server_status(&status(false));
         assert_eq!(loading(&tracker), [true, true]);
+
+        assert!(!tracker.lacks_a_project());
+        tracker.on_server_status(&json!({ "health": "error", "quiescent": true }));
+        assert!(tracker.lacks_a_project());
+        tracker.on_server_status(&status(true));
+        assert!(!tracker.lacks_a_project());
     }
 
     #[test]
@@ -745,6 +1124,32 @@ mod tests {
         assert!(tracker.config_problem.message.is_some());
         tracker.on_language_status(&status("ProjectStatus", "OK"));
         assert!(tracker.config_problem.message.is_none());
+
+        // A changed build is loaded on request, and the status does not say that this failed.
+        tracker.on_language_status(&status("ServiceReady", "ServiceReady"));
+        assert_eq!(loading(&tracker), [false, false]);
+        let failed = "Synchronize project shop failed due to an error connecting to the Gradle \
+                      build. org.gradle.tooling.BuildActionFailureException";
+        tracker.expect_reload();
+        tracker.on_log_message(true, "Could not fetch model of type 'Map'");
+        tracker.on_log_message(false, failed);
+        assert_eq!(loading(&tracker), [true, true]);
+        tracker.on_language_status(&status("ProjectStatus", "OK"));
+        assert_eq!(loading(&tracker), [false, false]);
+        assert_eq!(tracker.config_problem(), Some(java::BUILD_FAILED));
+        // The first answer is about what was there before the second change.
+        tracker.expect_reload();
+        tracker.expect_reload();
+        tracker.on_language_status(&status("ProjectStatus", "OK"));
+        assert_eq!(loading(&tracker), [true, true]);
+        tracker.on_language_status(&status("ProjectStatus", "OK"));
+        assert_eq!(loading(&tracker), [false, false]);
+        assert_eq!(tracker.config_problem(), None);
+        tracker.expect_reload();
+        let broken = "An internal error occurred during: \"Updating project configurations\".";
+        tracker.on_log_message(true, broken);
+        assert_eq!(loading(&tracker), [false, false]);
+        assert_eq!(tracker.config_problem(), Some(java::BUILD_FAILED));
 
         let generation = tracker.generation();
         tracker.on_language_status(&status("ServiceReady", "ServiceReady"));
@@ -792,6 +1197,9 @@ mod tests {
         tracker.on_workspace_import(&state("STARTED", json!({})));
         tracker.on_progress("a".to_string(), "end", "");
         assert_eq!(loading(&tracker), [true, true]);
+        let failed = json!({ "status": "FAILED", "message": "Gradle sync failed" });
+        tracker.on_workspace_import(&state("FINISHED", failed.clone()));
+        assert!(tracker.has_nothing_imported());
         tracker.on_workspace_import(&state("FINISHED", json!({ "status": "SUCCESS" })));
         assert_eq!(loading(&tracker), [false, false]);
         assert_eq!(tracker.import_problem(), None);
@@ -806,8 +1214,8 @@ mod tests {
         tracker.on_progress("c".to_string(), "begin", "Importing");
         assert_ne!(tracker.generation(), generation);
         tracker.on_progress("c".to_string(), "end", "");
-        let failed = json!({ "status": "FAILED", "message": "Gradle sync failed" });
         tracker.on_workspace_import(&state("FINISHED", failed));
+        assert!(!tracker.has_nothing_imported());
         assert_eq!(loading(&tracker), [false, false]);
         assert!(tracker
             .import_problem()
@@ -911,7 +1319,7 @@ mod tests {
             assert_eq!(loading(&by_push), [false, false]);
         }
 
-        let mut native = ProgressTracker::new(ReadinessSignal::ProjectLoad);
+        let mut native = ProgressTracker::new(&Profile::for_preset(Some("vtsls")));
         native.on_initialized(true);
         assert_eq!(loading(&native), [false, false]);
     }
@@ -919,7 +1327,7 @@ mod tests {
     #[test]
     fn missing_signal_is_not_awaited_forever() {
         // Its progress is about projects that no request is waiting for.
-        let mut on_demand = ProgressTracker::new(ReadinessSignal::for_preset(Some("tsc")));
+        let mut on_demand = ProgressTracker::new(&Profile::for_preset(Some("tsc")));
         on_demand.on_initialized(true);
         on_demand.on_progress("t".to_string(), "begin", "Loading");
         assert_eq!(loading(&on_demand), [false, false]);

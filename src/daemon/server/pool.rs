@@ -1,14 +1,18 @@
 //! Pool of warm language server sessions with LRU and idle eviction.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::OnceCell;
 
 use super::session::{ClientContext, SessionKey, SessionLease, WorkspaceSession};
 use super::{lock, DaemonState};
+use crate::daemon::root::Language;
 use crate::error::{CallwakeError, DaemonError, Result};
+
+/// How long a server may take to end before the next one is started for the same project.
+const LAST_SERVER_LIMIT: Duration = Duration::from_secs(10);
 
 /// Deterministic LRU + idle-TTL eviction tracker for active workspace sessions.
 #[derive(Debug)]
@@ -112,6 +116,8 @@ pub(super) struct SessionPool {
     pub(super) lru: WorkspaceLru<SessionKey>,
     /// Keys whose latest server was ended because it was hung, until another one is started.
     pub(super) hung: HashSet<SessionKey>,
+    /// Sessions that were removed, and whose servers may still be there.
+    ending: HashMap<SessionKey, Weak<WorkspaceSession>>,
     /// Set on shutdown, after which no session is started anymore.
     pub(super) closed: bool,
 }
@@ -122,6 +128,7 @@ impl SessionPool {
             slots: HashMap::new(),
             lru: WorkspaceLru::new(max_workspaces),
             hung: HashSet::new(),
+            ending: HashMap::new(),
             closed: false,
         }
     }
@@ -132,6 +139,8 @@ impl SessionPool {
         if session.client.is_hung() {
             self.hung.insert(key.clone());
         }
+        self.ending.retain(|_, session| session.strong_count() > 0);
+        self.ending.insert(key.clone(), Arc::downgrade(&session));
         Some(session)
     }
 
@@ -242,6 +251,7 @@ impl DaemonState {
                 .get_or_init(|| {
                     started_here = true;
                     async {
+                        self.wait_for_last_server(key).await;
                         self.start_session(key, client)
                             .await
                             .map(Arc::new)
@@ -307,6 +317,22 @@ impl DaemonState {
                 retire_sessions([evicted_session]);
             }
             return Ok(lease);
+        }
+    }
+
+    /// Waits until the server that was there before has ended, if only one at a time can work with
+    /// the directory that it keeps its data in.
+    async fn wait_for_last_server(&self, key: &SessionKey) {
+        let last = lock(&self.pool).ending.remove(key);
+        let has_own_data = matches!(
+            key.language,
+            Language::Java | Language::Kotlin | Language::Scala
+        );
+        if let Some(last) = last
+            .and_then(|last| last.upgrade())
+            .filter(|_| has_own_data)
+        {
+            last.client.wait_until_ended(LAST_SERVER_LIMIT).await;
         }
     }
 

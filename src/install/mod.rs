@@ -13,20 +13,27 @@ use crate::install::rules::{apply_rules_file, RulesAction};
 
 pub use crate::install::files::backup_path;
 
-/// Tier-1 verified MCP client targets supported by `callwake install`.
+/// MCP clients that `callwake install` sets up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientTarget {
     Codex,
     Claude,
     Antigravity,
+    Gemini,
+    Cursor,
+    /// VS Code and the Copilot CLI, which share their configuration.
+    VsCode,
 }
 
 impl ClientTarget {
-    /// Returns all Tier-1 supported client targets in deterministic order.
+    /// Returns all of them, always in the same order.
     pub const ALL: &'static [ClientTarget] = &[
         ClientTarget::Codex,
         ClientTarget::Claude,
         ClientTarget::Antigravity,
+        ClientTarget::Gemini,
+        ClientTarget::Cursor,
+        ClientTarget::VsCode,
     ];
 
     /// Canonical CLI identifier for this client.
@@ -35,6 +42,9 @@ impl ClientTarget {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
+            Self::Gemini => "gemini",
+            Self::Cursor => "cursor",
+            Self::VsCode => "vscode",
         }
     }
 
@@ -44,15 +54,21 @@ impl ClientTarget {
             Self::Codex => home.join(".codex").join("config.toml"),
             Self::Claude => home.join(".claude.json"),
             Self::Antigravity => home.join(".gemini").join("config").join("mcp_config.json"),
+            Self::Gemini => home.join(".gemini").join("settings.json"),
+            Self::Cursor => home.join(".cursor").join("mcp.json"),
+            Self::VsCode => home.join(".copilot").join("mcp-config.json"),
         }
     }
 
-    /// Relative behavioral rules file path under the user's home directory.
-    pub fn rules_path(self, home: &Path) -> PathBuf {
+    /// Relative behavioral rules file path under the user's home directory, if this client reads
+    /// one for all projects. Two of them share theirs.
+    pub fn rules_path(self, home: &Path) -> Option<PathBuf> {
         match self {
-            Self::Codex => home.join(".codex").join("AGENTS.md"),
-            Self::Claude => home.join(".claude").join("CLAUDE.md"),
-            Self::Antigravity => home.join(".gemini").join("GEMINI.md"),
+            Self::Codex => Some(home.join(".codex").join("AGENTS.md")),
+            Self::Claude => Some(home.join(".claude").join("CLAUDE.md")),
+            Self::Antigravity | Self::Gemini => Some(home.join(".gemini").join("GEMINI.md")),
+            Self::Cursor => None,
+            Self::VsCode => Some(home.join(".copilot").join("copilot-instructions.md")),
         }
     }
 
@@ -60,17 +76,28 @@ impl ClientTarget {
     pub fn hook_path(self, home: &Path) -> Option<PathBuf> {
         match self {
             Self::Claude => Some(home.join(".claude").join("settings.json")),
-            Self::Codex | Self::Antigravity => None,
+            _ => None,
         }
     }
 
     /// Returns true if this client's configuration file or directory exists under `home`.
     pub fn is_detected(self, home: &Path) -> bool {
-        match self {
-            Self::Codex => self.config_path(home).is_file() || home.join(".codex").is_dir(),
-            Self::Claude => self.config_path(home).is_file() || home.join(".claude").is_dir(),
-            Self::Antigravity => self.config_path(home).is_file() || home.join(".gemini").is_dir(),
-        }
+        let has_dir = |name: &str| home.join(name).is_dir();
+        self.config_path(home).is_file()
+            || match self {
+                Self::Codex => has_dir(".codex"),
+                Self::Claude => has_dir(".claude"),
+                // Another client keeps its files in the same directory.
+                Self::Antigravity => {
+                    let own = ["config", "antigravity", "antigravity-cli"];
+                    own.iter().any(|name| has_dir(&format!(".gemini/{name}")))
+                }
+                Self::Gemini => has_dir(".gemini") && !Self::Antigravity.is_detected(home),
+                Self::Cursor => has_dir(".cursor"),
+                Self::VsCode => [".copilot", ".vscode", ".vscode-insiders"]
+                    .iter()
+                    .any(|name| has_dir(name)),
+            }
     }
 }
 
@@ -115,6 +142,8 @@ pub struct ClientOperationReport {
     pub rules_backup: Option<PathBuf>,
     pub rules_action: Option<RulesAction>,
     pub rules_diff: Option<String>,
+    /// The rules were asked for, but this client has no file for them.
+    pub lacks_rules: bool,
     /// The file with the post-edit hook and what happened to it.
     pub hook: Option<(PathBuf, ConfigUpdate)>,
 }
@@ -210,7 +239,6 @@ pub fn print_config_snippet(format: PrintConfigFormat) -> String {
 /// Executes install or uninstall across selected client targets and platform shortcuts.
 pub fn run_install_full(opts: &InstallOptions) -> Result<InstallRunReport> {
     let home = resolve_home_dir(opts.home_dir.as_deref())?;
-    let mut reports = Vec::with_capacity(opts.targets.len());
     let mut has_hook = opts.targets.iter().map(|client| client.hook_path(&home));
     if opts.with_hook && !has_hook.any(|path| path.is_some()) {
         return Err(CallwakeError::Config(
@@ -219,28 +247,65 @@ pub fn run_install_full(opts: &InstallOptions) -> Result<InstallRunReport> {
         ));
     }
 
-    for &client in &opts.targets {
-        let config_path = client.config_path(&home);
-        let cfg_res = apply_client_config(client, &config_path, opts.uninstall, opts.dry_run)?;
+    if !opts.dry_run {
+        // A file that cannot be changed keeps the others from being changed as well.
+        let preview = InstallOptions {
+            dry_run: true,
+            ..opts.clone()
+        };
+        change_clients(&preview, &home)?;
+    }
+    let clients = change_clients(opts, &home)?;
+    let shortcut = apply_platform_shortcut(opts)?;
+    Ok(InstallRunReport { clients, shortcut })
+}
 
-        let (rules_path, rules_action, rules_backup, rules_diff) =
-            if opts.with_rules || opts.uninstall {
-                let r_path = client.rules_path(&home);
-                let should_touch = opts.with_rules || (opts.uninstall && r_path.is_file());
-                if should_touch {
-                    let rules_res = apply_rules_file(&r_path, opts.uninstall, opts.dry_run)?;
-                    (
-                        Some(r_path),
-                        Some(rules_res.action),
-                        rules_res.backup,
-                        rules_res.diff,
-                    )
-                } else {
-                    (None, None, None, None)
-                }
+/// Returns true if a client that is not in `targets` has the server and reads the rules at `path`.
+fn is_rules_file_in_use(path: &Path, targets: &[ClientTarget], home: &Path) -> bool {
+    let others = ClientTarget::ALL.iter();
+    let mut others = others.filter(|client| !targets.contains(client));
+    others.any(|client| {
+        let removal = || apply_client_config(*client, &client.config_path(home), true, true);
+        client.rules_path(home).as_deref() == Some(path)
+            && removal().is_ok_and(|update| update.action != ConfigAction::Unchanged)
+    })
+}
+
+fn change_clients(opts: &InstallOptions, home: &Path) -> Result<Vec<ClientOperationReport>> {
+    let mut reports = Vec::with_capacity(opts.targets.len());
+    for &client in &opts.targets {
+        let config_path = client.config_path(home);
+        let at = |path: &Path, err: CallwakeError| {
+            CallwakeError::Config(format!(
+                "{} was not changed: {}. Nothing else was changed either. To leave it out, name \
+                 the clients with --client, and add the server to it by hand, see 'callwake \
+                 install --print-config json'",
+                path.display(),
+                err.user_message()
+            ))
+        };
+        let cfg_res = apply_client_config(client, &config_path, opts.uninstall, opts.dry_run)
+            .map_err(|err| at(&config_path, err))?;
+
+        let rules_path = client.rules_path(home);
+        let lacks_rules = rules_path.is_none() && opts.with_rules && !opts.uninstall;
+        let rules_path = rules_path.filter(|path| {
+            if opts.uninstall {
+                path.is_file() && !is_rules_file_in_use(path, &opts.targets, home)
             } else {
-                (None, None, None, None)
-            };
+                opts.with_rules
+            }
+        });
+        let rules = match &rules_path {
+            Some(path) => {
+                let update = apply_rules_file(path, opts.uninstall, opts.dry_run);
+                Some(update.map_err(|err| at(path, err))?)
+            }
+            None => None,
+        };
+        let rules_action = rules.as_ref().map(|update| update.action);
+        let (rules_backup, rules_diff) =
+            rules.map_or((None, None), |update| (update.backup, update.diff));
 
         // Without its program, a hook would fail after every edit. Settings that do not mention it are
         // none of our business, and may even be broken.
@@ -248,11 +313,12 @@ pub fn run_install_full(opts: &InstallOptions) -> Result<InstallRunReport> {
             std::fs::read_to_string(path).is_ok_and(|settings| settings.contains("--claude"))
         };
         let hook = client
-            .hook_path(&home)
+            .hook_path(home)
             .filter(|path| opts.with_hook || (opts.uninstall && has_hook(path)));
         let hook = match hook {
             Some(path) => {
-                let update = apply_claude_hook(&path, opts.uninstall, opts.dry_run)?;
+                let update = apply_claude_hook(&path, opts.uninstall, opts.dry_run)
+                    .map_err(|err| at(&path, err))?;
                 Some((path, update))
             }
             None => None,
@@ -268,16 +334,11 @@ pub fn run_install_full(opts: &InstallOptions) -> Result<InstallRunReport> {
             rules_backup,
             rules_action,
             rules_diff,
+            lacks_rules,
             hook,
         });
     }
-
-    let shortcut = apply_platform_shortcut(opts)?;
-
-    Ok(InstallRunReport {
-        clients: reports,
-        shortcut,
-    })
+    Ok(reports)
 }
 
 fn apply_platform_shortcut(opts: &InstallOptions) -> Result<Option<ShortcutReport>> {
@@ -573,8 +634,10 @@ pub fn format_install_run_report(run: &InstallRunReport, dry_run: bool) -> Strin
     let mut lines = Vec::new();
 
     if run.clients.is_empty() {
+        let clients: Vec<&str> = ClientTarget::ALL.iter().map(|client| client.id()).collect();
         lines.push(format!(
-            "{prefix}No supported MCP client configurations detected. Pass --client <codex|claude|antigravity|all> or --print-config <json|toml>."
+            "{prefix}No supported MCP client configurations detected. Pass --client <{}|all> or --print-config <json|toml>.",
+            clients.join("|")
         ));
     }
 
@@ -621,6 +684,13 @@ pub fn format_install_run_report(run: &InstallRunReport, dry_run: bool) -> Strin
                 update.backup.as_deref(),
                 update.diff.as_deref(),
             );
+        }
+        if r.lacks_rules {
+            lines.push(format!(
+                "{prefix}[{}] rules  None: this client only takes rules for all projects in its \
+                 settings window",
+                r.client.id()
+            ));
         }
     }
 
@@ -825,6 +895,120 @@ args = [\"--serve\"]
         let expected = "--- a\n+++ a\n@@ -3999,4 +3999,5 @@\n secret 3998\n secret 3999\n+added\n \
                         secret 4000\n secret 4001";
         assert_eq!(diff, expected);
+    }
+
+    #[test]
+    fn clients_are_detected_by_their_own_files() {
+        let detected = |dirs: &[&str], files: &[&str]| {
+            let home = tempfile::tempdir().unwrap();
+            for dir in dirs {
+                fs::create_dir_all(home.path().join(dir)).unwrap();
+            }
+            for file in files {
+                let file = home.path().join(file);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, "{}").unwrap();
+            }
+            let clients = detect_installed_clients(home.path()).into_iter();
+            clients.map(ClientTarget::id).collect::<Vec<_>>()
+        };
+        assert!(detected(&[], &[]).is_empty());
+        assert_eq!(detected(&[".gemini"], &[]), ["gemini"]);
+        assert_eq!(detected(&[".gemini/antigravity"], &[]), ["antigravity"]);
+        assert_eq!(detected(&[".gemini/config"], &[]), ["antigravity"]);
+        let both = detected(&[".gemini/config"], &[".gemini/settings.json"]);
+        assert_eq!(both, ["antigravity", "gemini"]);
+        assert_eq!(detected(&[".cursor", ".vscode"], &[]), ["cursor", "vscode"]);
+        assert_eq!(detected(&[], &[".copilot/mcp-config.json"]), ["vscode"]);
+    }
+
+    fn options(home: &Path, targets: &[ClientTarget]) -> InstallOptions {
+        InstallOptions {
+            targets: targets.to_vec(),
+            dry_run: false,
+            uninstall: false,
+            with_rules: true,
+            with_hook: false,
+            no_shortcut: true,
+            home_dir: Some(home.to_path_buf()),
+        }
+    }
+
+    #[test]
+    fn each_client_gets_the_entry_that_it_expects() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let json = |path: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(home.join(path)).unwrap()).unwrap()
+        };
+        let opts = options(home, ClientTarget::ALL);
+        let report = run_install_full(&opts).unwrap();
+        let text = format_install_run_report(&report, false);
+        assert!(text.contains("[cursor] rules  None: "), "{text}");
+
+        let entry = |path: &str| json(path)["mcpServers"]["callwake"].clone();
+        let gemini = serde_json::json!({ "command": "callwake", "args": ["mcp"] });
+        assert_eq!(entry(".gemini/settings.json"), gemini);
+        let cursor = serde_json::json!({
+            "type": "stdio", "command": "callwake", "args": ["mcp"]
+        });
+        assert_eq!(entry(".cursor/mcp.json"), cursor);
+        let copilot = serde_json::json!({
+            "type": "stdio", "command": "callwake", "args": ["mcp"], "tools": ["*"]
+        });
+        assert_eq!(entry(".copilot/mcp-config.json"), copilot);
+        let rules = fs::read_to_string(home.join(".copilot/copilot-instructions.md")).unwrap();
+        assert!(rules.contains("callwake:start"), "{rules}");
+
+        // Everything that was created is gone again.
+        let opts = InstallOptions {
+            uninstall: true,
+            ..opts
+        };
+        run_install_full(&opts).unwrap();
+        for client in ClientTarget::ALL {
+            assert!(!client.config_path(home).exists(), "{client:?}");
+            let rules = client.rules_path(home);
+            assert!(!rules.is_some_and(|path| path.exists()), "{client:?}");
+        }
+    }
+
+    #[test]
+    fn rules_stay_as_long_as_one_client_needs_them() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let shared = [ClientTarget::Antigravity, ClientTarget::Gemini];
+        run_install_full(&options(home, &shared)).unwrap();
+        let rules = home.join(".gemini").join("GEMINI.md");
+        let text = fs::read_to_string(&rules).unwrap();
+        assert_eq!(text.matches("callwake:start").count(), 1, "{text}");
+
+        for (client, is_kept) in [
+            (ClientTarget::Gemini, true),
+            (ClientTarget::Antigravity, false),
+        ] {
+            let opts = InstallOptions {
+                uninstall: true,
+                ..options(home, &[client])
+            };
+            run_install_full(&opts).unwrap();
+            assert_eq!(rules.exists(), is_kept, "{client:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_changed_if_one_file_cannot_be() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = home.path().join(".gemini").join("settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let text = "{\n  // dark\n  \"theme\": \"x\"\n}\n";
+        fs::write(&settings, text).unwrap();
+        let opts = options(home.path(), ClientTarget::ALL);
+        let error = run_install_full(&opts).unwrap_err().to_string();
+        assert!(error.contains("settings.json was not changed"), "{error}");
+        assert!(error.contains("--print-config json"), "{error}");
+        assert_eq!(fs::read_to_string(&settings).unwrap(), text);
+        assert!(!home.path().join(".claude.json").exists());
     }
 
     #[test]

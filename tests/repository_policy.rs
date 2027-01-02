@@ -198,6 +198,7 @@ fn releases_are_attested_and_verified_before_they_are_published() {
         "uses: actions/attest-build-provenance@",
         "for file in dist/*; do",
         "gh attestation verify \"$file\"",
+        "cp \"$BUNDLE\" \"dist/callwake-${GITHUB_REF_NAME}.sigstore.json\"",
         "gh release create \"${GITHUB_REF_NAME}\" dist/*",
     ]
     .map(position);
@@ -212,12 +213,14 @@ fn releases_are_attested_and_verified_before_they_are_published() {
     // GitHub offers no attestations for private repositories. Nothing else may skip them.
     let condition = "        if: ${{ !github.event.repository.private }}\n";
     for step in [
-        "- name: Attest build provenance\n",
+        "- name: Attest build provenance\n        id: attest\n",
         "- name: Verify provenance of everything that is published\n",
+        "- name: Add the provenance to the release\n",
     ] {
         position(&format!("{step}{condition}"));
     }
-    assert_eq!(release.matches(" if: ").count(), 2);
+    assert_eq!(release.matches(" if: ").count(), 3);
+    position("BUNDLE: ${{ steps.attest.outputs.bundle-path }}\n");
 
     // Code of dependencies runs during the build, which therefore may not publish anything.
     let (before_jobs, _) = workflow.split_once("\njobs:\n").expect("jobs");

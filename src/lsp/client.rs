@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,7 +12,7 @@ use tokio::io::{
 };
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot, watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify};
 use tokio::time::{sleep, timeout, timeout_at};
 
 use crate::daemon::files::read_source_text;
@@ -19,21 +20,26 @@ use crate::daemon::files::read_text_within;
 use crate::daemon::logger::FileLogger;
 use crate::daemon::registry::ResolvedServer;
 use crate::daemon::root::{is_file_on_disk, is_path_within_root, leads_off_disk, Language};
-use crate::daemon::sync::FileChangeType;
+use crate::daemon::sync::{Cause, FileChangeType};
 use crate::daemon::trust::{WithheldTools, WorkspaceTrust};
 use crate::error::{CallwakeError, DaemonError, Result, ServerExit};
 use crate::ipc::processes::ProcessTree;
+use crate::lsp::components::{Components, SCRIPTS_DOCUMENT};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsStore};
 use crate::lsp::encoding::Position;
+use crate::lsp::kotlin::SourceFolders;
+use crate::lsp::launch;
+use crate::lsp::masking::only_scripts;
+use crate::lsp::profile::Profile;
 use crate::lsp::readiness::{
     ProgressTracker, ReadinessSignal, ServerReadiness, PROJECTS_LOADED_METHOD,
     SERVER_STATUS_CAPABILITY, SERVER_STATUS_METHOD, WORKSPACE_IMPORT_METHOD,
 };
-use crate::lsp::untrusted::{
-    check_trust, initialization_options, python_problem, typescript_problem,
-};
-use crate::lsp::uri::{normalize_uri, path_str_to_uri, uri_to_path};
-use crate::lsp::{clangd, csharp, java, kotlin};
+use crate::lsp::scala::{self, Build, BuildCheck, EditedDocument};
+use crate::lsp::symbols::tidy;
+use crate::lsp::untrusted::{python_problem, typescript_problem};
+use crate::lsp::uri::{normalize_uri, path_str_to_uri, path_to_uri, uri_to_path};
+use crate::lsp::{clangd, dart, elixir, go, java, kotlin, lua, ruby, sorbet, swift};
 
 /// Hard frame size cap (64 MB) for incoming and outgoing LSP JSON-RPC messages.
 pub const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -90,6 +96,23 @@ const COMPLAINT_DELAY: Duration = Duration::from_millis(500);
 /// Lines and characters to repeat of what a server says that cannot start.
 const MAX_COMPLAINTS: usize = 3;
 const MAX_COMPLAINT_CHARS: usize = 300;
+
+/// Returns the first `limit` characters of `text`.
+fn shorten(text: &str, limit: usize) -> Cow<'_, str> {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => Cow::Owned(format!("{}...", &text[..end])),
+        None => Cow::Borrowed(text),
+    }
+}
+
+/// Longest message of a server that the log shows in full. Some list all errors of a project in one.
+const MAX_LOGGED_CHARS: usize = 2_000;
+
+/// Longest message of a server that is repeated as the reason of an answer.
+const MAX_SHOWN_CHARS: usize = 300;
+
+/// Value of `edits_sent` before the server got to know any document.
+const FIRST_EDIT: u64 = 1;
 
 /// Command of the TypeScript servers that passes a request on to `tsserver`.
 const TSSERVER_REQUEST_COMMAND: &str = "typescript.tsserverRequest";
@@ -200,9 +223,9 @@ pub fn default_initialization_options(language: Language) -> Value {
             ]
         }),
         Language::Java => java::initialization_options(),
-        Language::Kotlin | Language::CSharp => json!({}),
-        // See `lsp::clangd` for the options that depend on the installed compilers.
-        Language::C | Language::Cpp => json!({}),
+        // See `lsp::clangd` for the options that depend on the installed compilers, and
+        // `lsp::launch` for those of the other servers.
+        _ => json!({}),
     }
 }
 
@@ -230,7 +253,7 @@ pub fn workspace_settings(language: Language, options: Value) -> Value {
             settings
         }
         Language::Java => options["settings"].clone(),
-        Language::Kotlin | Language::CSharp | Language::C | Language::Cpp => options,
+        _ => options,
     }
 }
 
@@ -487,10 +510,35 @@ struct Connection {
     marks_sent: AtomicU64,
     /// The latest of them that it has reached.
     mark_reached: watch::Sender<u64>,
+    /// Number of messages that told the server about another content of any file.
+    edits_sent: AtomicU64,
+    /// The revision of the diagnostics before the last of them.
+    edited_at: AtomicU64,
+    /// How many of these `jdtls` or Metals had got when it was last asked to build the project,
+    /// and did it.
+    edits_built: AtomicU64,
+    /// Held by the one that has `jdtls` build the project.
+    build_turn: AsyncMutex<()>,
+    /// What Metals knows of the build. Held by the one that has it compiled.
+    build: AsyncMutex<Option<Build>>,
+    build_check: AsyncMutex<BuildCheck>,
+    /// The documents that Metals has open.
+    open_documents: Mutex<HashSet<String>>,
+    /// Those that it was told about changes of, see [`LspClient::renew_index`].
+    changed_documents: Mutex<HashSet<String>>,
+    /// Those of them that it may have reported old errors of, see
+    /// [`LspClient::repeat_scala_reports`]. Held while a document is changed.
+    edited_documents: AsyncMutex<HashMap<String, EditedDocument>>,
+    /// The open documents that the server for Dart has analyzed, see [`dart::LABELS_METHOD`].
+    analyzed_documents: Mutex<HashSet<String>>,
+    /// What the server for Kotlin has said last about the project.
+    source_folders: AsyncMutex<Option<SourceFolders>>,
     /// What `clangd` does, for each open file.
     clangd_files: Mutex<HashMap<String, clangd::FileWork>>,
     /// The first lines that the server wrote to its error output.
     complaints: Mutex<Vec<String>>,
+    /// The latest error that the server had shown to the user, and `edits_sent` at that time.
+    shown_error: Mutex<Option<(u64, String)>>,
     /// Why the server is gone, once it is.
     exit: watch::Sender<Option<ServerExit>>,
     /// Makes [`supervise`] end the processes at once.
@@ -641,12 +689,7 @@ impl Connection {
     /// Returns what the server had to complain about when it started.
     fn complaints(&self) -> String {
         let lines = self.complaints.lock().map(|lines| lines.join(" "));
-        let mut text = lines.unwrap_or_default();
-        if let Some((end, _)) = text.char_indices().nth(MAX_COMPLAINT_CHARS) {
-            text.truncate(end);
-            text.push_str("...");
-        }
-        text
+        shorten(&lines.unwrap_or_default(), MAX_COMPLAINT_CHARS).into_owned()
     }
 
     fn signal_activity(&self) {
@@ -843,29 +886,6 @@ async fn supervise(
     ended.send_replace(true);
 }
 
-/// Returns the program and arguments that start `server` for the project in `root`.
-fn launch_command(server: &ResolvedServer, root: &Path) -> Result<(PathBuf, Vec<String>)> {
-    match server.known_preset_id() {
-        Some("jdtls") => java::launch_command(server, root),
-        Some("roslyn-language-server" | "csharp-ls") => {
-            check_trust(server)?;
-            Ok(server.launch_command())
-        }
-        Some("kotlin-lsp") => {
-            check_trust(server)?;
-            let (program, mut args) = server.launch_command();
-            args.extend(kotlin::extra_args(root, &args)?);
-            Ok((program, args))
-        }
-        Some("clangd") => {
-            let (program, mut args) = server.launch_command();
-            args.extend(clangd::extra_args(server));
-            Ok((program, args))
-        }
-        _ => Ok(server.launch_command()),
-    }
-}
-
 /// Asynchronous LSP 3.17 JSON-RPC 2.0 client managing a child language server process.
 pub struct LspClient {
     processes: Arc<ProcessTree>,
@@ -881,8 +901,32 @@ pub struct LspClient {
     retry_policy: RetryPolicy,
     logger: FileLogger,
     language: Language,
+    profile: Profile,
+    /// Directory that the server was started for.
+    root: PathBuf,
     /// Directory whose files are part of the workspace.
     diagnostics_root: PathBuf,
+    /// What the results leave out, see [`launch::Launch::gap`].
+    gap: Option<String>,
+    /// See [`launch::Launch::index_problem`].
+    index_problem: Option<String>,
+    /// See [`swift::PackageCheck`].
+    swift_package: Option<swift::PackageCheck>,
+    components: Components,
+    /// Number of the last change of the document that tells how far the server got, see
+    /// [`crate::lsp::elixir`].
+    fence: AsyncMutex<u64>,
+    /// See [`elixir::CompiledDocuments`].
+    compiled_documents: elixir::CompiledDocuments,
+    /// See [`go::Packages`].
+    go_packages: go::Packages,
+    /// See [`LspClient::build_java`].
+    has_asked_for_build: AtomicBool,
+    /// See [`lua::Modules`].
+    lua_modules: lua::Modules,
+    /// Requests for the diagnostics of a document that are in progress. A second one would end the
+    /// first with what there is so far.
+    pulls: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     trust: Option<WorkspaceTrust>,
     withheld: Option<WithheldTools>,
     /// Version of TypeScript that the server uses, or `None` if it does not tell.
@@ -913,36 +957,26 @@ impl LspClient {
         hang_limit: Duration,
         logger: FileLogger,
     ) -> Result<Self> {
-        let (options, (program, args), dotnet_root, withheld) = {
+        let (launch, withheld) = {
             let server = server.clone();
             let root = workspace_root.to_path_buf();
             tokio::task::spawn_blocking(move || {
-                Ok::<_, CallwakeError>((
-                    match server.known_preset_id() {
-                        Some("kotlin-lsp") => kotlin::initialization_options(&root)?,
-                        _ => initialization_options(&server, language)?,
-                    },
-                    launch_command(&server, &root)?,
-                    match language {
-                        Language::CSharp => csharp::missing_root(&server),
-                        _ => None,
-                    },
-                    server.withheld(),
-                ))
+                let launch = launch::prepare(&server, language, &root)?;
+                Ok::<_, CallwakeError>((launch, server.withheld()))
             })
             .await
             .map_err(DaemonError::BackgroundTask)??
         };
-        let mut cmd = Command::new(&program);
+        let options = launch.options;
+        let profile = Profile::of(server);
+        let mut cmd = Command::new(&launch.program);
         // The daemon may have been started by hand, with all variables of the user.
         cmd.env_clear().envs(server.environment.iter().cloned());
         if let Some(path) = &server.path_env {
             cmd.env("PATH", path);
         }
-        if let Some(root) = dotnet_root {
-            cmd.env(csharp::ROOT_ENV, root);
-        }
-        cmd.args(&args)
+        cmd.envs(launch.environment);
+        cmd.args(&launch.args)
             .current_dir(workspace_root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -971,6 +1005,18 @@ impl LspClient {
             offered_edit: Mutex::default(),
             told_at: Mutex::default(),
             marks_sent: AtomicU64::new(0),
+            edits_sent: AtomicU64::new(FIRST_EDIT),
+            shown_error: Mutex::default(),
+            edited_at: AtomicU64::new(0),
+            edits_built: AtomicU64::new(0),
+            build_turn: AsyncMutex::default(),
+            build: AsyncMutex::default(),
+            build_check: AsyncMutex::default(),
+            open_documents: Mutex::default(),
+            changed_documents: Mutex::default(),
+            edited_documents: AsyncMutex::default(),
+            analyzed_documents: Mutex::default(),
+            source_folders: AsyncMutex::default(),
             mark_reached: watch::Sender::new(0),
             clangd_files: Mutex::default(),
             complaints: Mutex::default(),
@@ -988,9 +1034,7 @@ impl LspClient {
             diagnostics: Arc::new(Mutex::new(DiagnosticsStore::with_workspace_root(
                 diagnostics_root.to_path_buf(),
             ))),
-            progress: Mutex::new(ProgressTracker::new(ReadinessSignal::for_preset(
-                server.known_preset_id(),
-            ))),
+            progress: Mutex::new(ProgressTracker::new(&profile)),
             diagnostic_refreshes: AtomicU64::new(0),
             activity: watch::Sender::new(0),
             logger: logger.clone(),
@@ -1004,10 +1048,9 @@ impl LspClient {
         ));
 
         // Pre-register server-to-client request handlers BEFORE sending `initialize`.
-        let mut server_handlers = build_server_handlers(
-            workspace_settings(language, options.clone()),
-            workspace_folders(workspace_root)?,
-        );
+        let mut folders = workspace_folders(workspace_root)?;
+        profile.addresses.respell(&mut folders);
+        let mut server_handlers = build_server_handlers(launch.settings.clone(), folders);
         if server.known_preset_id() == Some("kotlin-lsp") {
             let offers = Arc::clone(&connection);
             let refuse = Arc::clone(&server_handlers["workspace/applyEdit"]);
@@ -1086,7 +1129,19 @@ impl LspClient {
             retry_policy: RetryPolicy::default(),
             logger,
             language,
+            profile,
+            root: workspace_root.to_path_buf(),
             diagnostics_root: diagnostics_root.to_path_buf(),
+            gap: launch.gap,
+            index_problem: launch.index_problem,
+            swift_package: launch.swift_package,
+            components: launch.components,
+            fence: AsyncMutex::new(0),
+            compiled_documents: elixir::CompiledDocuments::default(),
+            go_packages: go::Packages::default(),
+            has_asked_for_build: AtomicBool::new(false),
+            lua_modules: lua::Modules::default(),
+            pulls: Mutex::default(),
             trust: server.trust.clone(),
             withheld,
             typescript_version: OnceLock::new(),
@@ -1119,12 +1174,78 @@ impl LspClient {
             let version = init_result["serverInfo"]["version"].as_str();
             client.typescript_version = OnceLock::from(version.map(str::to_string));
         }
-        if client.progress().signal() == ReadinessSignal::ProjectsLoaded {
-            // It only announces this to clients that take registrations for it later.
+        if matches!(
+            client.progress().signal(),
+            ReadinessSignal::ProjectsLoaded | ReadinessSignal::IndexRequest
+        ) {
+            // They only announce this to clients that take registrations for it later.
             client.capabilities.diagnostic_provider = true;
+        }
+        if launch.announces_settings {
+            let params = json!({ "settings": launch.settings });
+            client
+                .notify("workspace/didChangeConfiguration", params)
+                .await?;
+        }
+        if client.capabilities.tsserver_requests {
+            client.hasten_tsserver_watchers().await;
         }
         client.initialized_at = Instant::now();
         Ok(client)
+    }
+
+    /// The directory that the server was started for.
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    pub(crate) fn fence(&self) -> &AsyncMutex<u64> {
+        &self.fence
+    }
+
+    pub(super) fn lua_modules(&self) -> &lua::Modules {
+        &self.lua_modules
+    }
+
+    pub(super) fn has_asked_for_build(&self) -> &AtomicBool {
+        &self.has_asked_for_build
+    }
+
+    pub(super) fn go_packages(&self) -> &go::Packages {
+        &self.go_packages
+    }
+
+    pub(crate) fn compiled_documents(&self) -> &elixir::CompiledDocuments {
+        &self.compiled_documents
+    }
+
+    /// Returns what the results leave out because the server has to do without something.
+    pub(crate) fn gap(&self) -> Option<&str> {
+        self.gap.as_deref()
+    }
+
+    /// Returns why the server does not know where names are used in files that are not open.
+    pub(crate) fn index_problem(&self) -> Option<&str> {
+        self.index_problem.as_deref()
+    }
+
+    pub(super) fn swift_package(&self) -> Option<&swift::PackageCheck> {
+        self.swift_package.as_ref()
+    }
+
+    /// Returns why the server cannot check files of `language`, if it knows only a part of those
+    /// that it is responsible for.
+    pub(crate) fn missing_support(&self, language: Language) -> Option<&str> {
+        self.components.obstacle(language)
+    }
+
+    /// What a server for TypeScript can do with components.
+    pub(crate) fn components(&self) -> &Components {
+        &self.components
     }
 
     pub(crate) fn diagnostics_root(&self) -> &Path {
@@ -1310,7 +1431,10 @@ impl LspClient {
                         "versionSupport": true
                     },
                     "diagnostic": {
-                        "dynamicRegistration": false
+                        // Without it, the Swift server sends reports that do not tell which version
+                        // of a file they are about.
+                        "dynamicRegistration":
+                            self.progress().signal() == ReadinessSignal::IndexRequest
                     },
                     "hover": {
                         "contentFormat": ["markdown", "plaintext"]
@@ -1338,9 +1462,14 @@ impl LspClient {
             }
         });
 
-        // This one reads what it has stored about the project first.
+        // These read what they have stored about the project first, or start other programs.
         let limit = match self.language {
-            Language::Kotlin => 3 * DEFAULT_REQUEST_TIMEOUT,
+            Language::Java
+            | Language::Kotlin
+            | Language::Scala
+            | Language::CSharp
+            | Language::Elixir
+            | Language::PowerShell => 3 * DEFAULT_REQUEST_TIMEOUT,
             _ => DEFAULT_REQUEST_TIMEOUT,
         };
         let init_result = self.send_request_once("initialize", params, limit).await?;
@@ -1422,10 +1551,10 @@ impl LspClient {
             id,
             sent_at: Instant::now(),
         };
+        let mut message = request_message(id, method, params);
+        self.profile.addresses.respell(&mut message);
         let exchange = async {
-            self.connection
-                .write(&request_message(id, method, params))
-                .await?;
+            self.connection.write(&message).await?;
             reply.await.unwrap_or_else(|_| {
                 Err(CallwakeError::Protocol(format!(
                     "response channel dropped for '{method}'"
@@ -1442,13 +1571,17 @@ impl LspClient {
 
     /// Sends a JSON-RPC notification (no response expected).
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        self.connection
-            .write(&json!({
-                "jsonrpc": "2.0",
-                "method": method,
-                "params": params
-            }))
-            .await
+        let mut message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        self.profile.addresses.respell(&mut message);
+        self.connection.write(&message).await
+    }
+
+    /// Waits until the server has read what it was told, if it does not do so on its own.
+    async fn await_reading(&self) -> Result<()> {
+        if self.profile.answers_early {
+            self.wait_for_barrier(DEFAULT_REQUEST_TIMEOUT).await?;
+        }
+        Ok(())
     }
 
     pub async fn did_open(
@@ -1458,35 +1591,55 @@ impl LspClient {
         version: i32,
         text: &str,
     ) -> Result<()> {
+        let is_looked_at_later =
+            self.progress().signal() == ReadinessSignal::BuildOnSave && elixir::is_script(uri);
         self.note_clangd_version(uri, true);
+        self.compiled_documents.sent.fetch_add(1, Ordering::SeqCst);
+        self.note_mix_source(uri, false);
+        let mut edited = self.edited_documents().lock().await;
+        if let Some(edited) = edited.get_mut(uri) {
+            edited.version = version;
+            edited.text = text.to_string();
+            edited.is_open = true;
+        }
         self.notify(
             "textDocument/didOpen",
             json!({
                 "textDocument": {
                     "uri": uri,
                     "languageId": language_id,
-                    "version": version,
+                    "version": version - i32::from(is_looked_at_later),
                     "text": text
                 }
             }),
         )
-        .await
+        .await?;
+        drop(edited);
+        if self.progress().signal() == ReadinessSignal::CompileRequest {
+            lock(&self.connection.open_documents).insert(uri.to_string());
+        }
+        if is_looked_at_later {
+            let end = Position::end_of(text);
+            let cause = Cause::OtherFiles;
+            return self.did_change(uri, version, end, text, cause).await;
+        }
+        self.await_reading().await
     }
 
-    /// Replaces the content of a document, which so far ends at `replaced_end`, by `text`. If that
-    /// is the same, the new version is about changes of other files.
+    /// Replaces the content of a document, which so far ends at `replaced_end`, by `text`.
     pub async fn did_change(
         &self,
         uri: &str,
         version: i32,
         replaced_end: Position,
         text: &str,
-        is_same: bool,
+        cause: Cause,
     ) -> Result<()> {
+        self.compiled_documents.sent.fetch_add(1, Ordering::SeqCst);
         let mut change = json!({ "text": text });
         // Without a range, `vtsls` 0.3.0 only replaces as many lines as the new text has. The rest
         // of a longer old text stays, and may define what the new one is missing.
-        if self.capabilities.tsserver_requests
+        if (self.capabilities.tsserver_requests || self.profile.needs_range)
             && self.capabilities.text_document_sync.change == DocumentChangeSync::Incremental
         {
             change["range"] = json!({
@@ -1501,12 +1654,36 @@ impl LspClient {
             },
             "contentChanges": [change]
         });
-        if is_same && self.progress().signal() == ReadinessSignal::EveryVersion {
-            // Without it, `clangd` stays silent if no header has changed.
+        if cause != Cause::Edit && self.progress().signal() == ReadinessSignal::EveryVersion {
+            // Without it, `clangd` stays silent if no header has changed. And it goes by their size
+            // and the second in which they were changed.
             params["forceRebuild"] = json!(true);
         }
         self.note_clangd_version(uri, false);
-        self.notify("textDocument/didChange", params).await
+        let revision = self.lock_diagnostics()?.revision();
+        let is_compiled_later = self.progress().signal() == ReadinessSignal::CompileRequest;
+        let mut edited = match is_compiled_later {
+            true => Some(self.edited_documents().lock().await),
+            false => None,
+        };
+        self.notify("textDocument/didChange", params).await?;
+        self.note_edit_sent(if cause == Cause::OtherFiles {
+            0
+        } else {
+            revision
+        });
+        if let Some(edited) = &mut edited {
+            lock(&self.connection.changed_documents).insert(uri.to_string());
+            let document = EditedDocument {
+                version,
+                text: text.to_string(),
+                is_open: true,
+                edit: self.edits_sent_and_built().0,
+            };
+            edited.insert(uri.to_string(), document);
+        }
+        drop(edited);
+        self.await_reading().await
     }
 
     /// Reports that the document on disk matches its synced content, for servers that ask
@@ -1517,20 +1694,53 @@ impl LspClient {
         if !sync.save || self.progress().signal() == ReadinessSignal::EveryVersion {
             return Ok(());
         }
+        self.note_mix_source(uri, false);
         let mut params = json!({ "textDocument": { "uri": uri } });
         if sync.save_include_text {
             params["text"] = Value::from(text);
         }
-        self.notify("textDocument/didSave", params).await
+        self.notify("textDocument/didSave", params).await?;
+        // The edit itself was noted when it was sent.
+        self.note_edit_sent(0);
+        Ok(())
+    }
+
+    /// Returns false if the server says nothing about a file that is opened again, because nothing
+    /// has changed since its last report. Silence means that there are no errors with these servers.
+    pub(crate) fn repeats_reports(&self) -> bool {
+        if let Language::Custom(custom) = self.language {
+            return !custom.reports_before_answers;
+        }
+        // Metals tells what the compiler has said about all files, open or not. Sorbet ignores it if
+        // a document is closed and opened again before it has looked at either.
+        !matches!(
+            self.progress().signal(),
+            ReadinessSignal::CompileRequest | ReadinessSignal::Fence
+        )
     }
 
     pub async fn did_close(&self, uri: &str) -> Result<()> {
         self.clangd_files().remove(uri);
+        lock(&self.connection.open_documents).remove(uri);
+        lock(&self.connection.analyzed_documents).remove(uri);
+        let revision = self.lock_diagnostics()?.revision();
+        let is_deleted = !uri_to_path(uri).is_ok_and(|path| path.is_file());
+        let mut edited = self.edited_documents().lock().await;
+        if is_deleted {
+            edited.remove(uri);
+        } else if let Some(edited) = edited.get_mut(uri) {
+            edited.is_open = false;
+        }
         self.notify(
             "textDocument/didClose",
             json!({ "textDocument": { "uri": uri } }),
         )
-        .await
+        .await?;
+        drop(edited);
+        if is_deleted {
+            self.note_edit_sent(revision);
+        }
+        Ok(())
     }
 
     pub async fn did_change_watched_files(
@@ -1539,6 +1749,15 @@ impl LspClient {
     ) -> Result<()> {
         if changes.is_empty() {
             return Ok(());
+        }
+        if let Ok(mut at) = self.connection.told_at.lock() {
+            *at = Some(Instant::now());
+        }
+        if self.profile.watches_files {
+            return Ok(());
+        }
+        for (uri, kind) in changes {
+            self.note_mix_source(uri, *kind == FileChangeType::Changed);
         }
         let entry = |uri: &str, kind: FileChangeType| json!({ "uri": uri, "type": kind as u8 });
         let mut entries: Vec<Value> = changes
@@ -1550,20 +1769,126 @@ impl LspClient {
             let mark = java::change_mark(&self.diagnostics_root, number)?;
             entries.push(entry(&mark, FileChangeType::Deleted));
         }
-        if let Ok(mut at) = self.connection.told_at.lock() {
-            *at = Some(Instant::now());
+        if self.progress().signal() == ReadinessSignal::Fence {
+            let changed = changes.iter().map(|(uri, _)| uri.as_str());
+            let message = sorbet::changed_files(changed, &self.root);
+            self.notify(sorbet::CHANGED_FILES_METHOD, message).await?;
+        } else {
+            let message = json!({ "changes": entries });
+            self.notify("workspace/didChangeWatchedFiles", message)
+                .await?;
         }
-        self.notify(
-            "workspace/didChangeWatchedFiles",
-            json!({ "changes": entries }),
-        )
-        .await
+        // The session knows whether these are edits that the server has not heard of yet.
+        self.note_edit_sent(0);
+        Ok(())
+    }
+
+    /// Called once the message is on its way, so that no build that began before counts for it.
+    /// For `revision`, see [`Self::note_outdated`].
+    fn note_edit_sent(&self, revision: u64) {
+        self.connection.edits_sent.fetch_add(1, Ordering::SeqCst);
+        self.note_outdated(revision);
+    }
+
+    /// Records that the files have changed since the diagnostics had this `revision`.
+    pub(crate) fn note_outdated(&self, revision: u64) {
+        self.connection
+            .edited_at
+            .fetch_max(revision, Ordering::SeqCst);
+    }
+
+    /// Returns the revision of the diagnostics before the last edit was sent. All later ones may be
+    /// about it.
+    pub(super) fn edited_at(&self) -> u64 {
+        self.connection.edited_at.load(Ordering::SeqCst)
+    }
+
+    /// Ends a server whose answers are not to be relied on any more, and returns the error that
+    /// makes the daemon ask a new one.
+    pub(super) fn give_up(&self, reason: &str) -> CallwakeError {
+        self.connection.abort(reason.into());
+        CallwakeError::ServerExited(reason.into())
+    }
+
+    /// Returns how often the server was told about another content of any file, and how many of
+    /// these messages came before the last build, see [`Self::note_built`].
+    pub(crate) fn edits_sent_and_built(&self) -> (u64, u64) {
+        let [sent, built] = [&self.connection.edits_sent, &self.connection.edits_built];
+        let built = built.load(Ordering::SeqCst);
+        (sent.load(Ordering::SeqCst), built)
+    }
+
+    /// Returns an error that a server added by the user has shown to them since the last edit, or
+    /// before it got to know any document, which then is about the project. It may say so nowhere else
+    /// that it cannot read the project.
+    pub(crate) fn shown_error(&self) -> Option<String> {
+        if !matches!(self.language(), Language::Custom(_)) {
+            return None;
+        }
+        let (edits, _) = self.edits_sent_and_built();
+        let shown = lock(&self.connection.shown_error).clone();
+        let is_current = |at: u64| at == edits || at == FIRST_EDIT;
+        shown.and_then(|(at, message)| is_current(at).then_some(message))
+    }
+
+    /// Records that the server has built the project after it got the first `edits` messages.
+    pub(crate) fn note_built(&self, edits: u64) {
+        self.connection
+            .edits_built
+            .fetch_max(edits, Ordering::SeqCst);
+    }
+
+    pub(super) fn build_turn(&self) -> &AsyncMutex<()> {
+        &self.connection.build_turn
+    }
+
+    pub(super) fn build(&self) -> &AsyncMutex<Option<Build>> {
+        &self.connection.build
+    }
+
+    pub(super) fn build_check(&self) -> &AsyncMutex<BuildCheck> {
+        &self.connection.build_check
+    }
+
+    pub(super) fn edited_documents(&self) -> &AsyncMutex<HashMap<String, EditedDocument>> {
+        &self.connection.edited_documents
+    }
+
+    /// The workspace, spelled like the paths that come from addresses of files.
+    pub(super) fn plain_root(&self) -> Result<PathBuf> {
+        uri_to_path(&path_to_uri(self.root())?)
+    }
+
+    pub(super) fn source_folders(&self) -> &AsyncMutex<Option<SourceFolders>> {
+        &self.connection.source_folders
+    }
+
+    /// Returns true if the server for Dart has analyzed the open document at `uri`.
+    pub(super) fn is_analyzed(&self, uri: &str) -> bool {
+        lock(&self.connection.analyzed_documents).contains(uri)
+    }
+
+    /// Returns the addresses of all documents that Metals has open.
+    pub(super) fn open_documents(&self) -> Vec<String> {
+        let open = lock(&self.connection.open_documents);
+        open.iter().cloned().collect()
+    }
+
+    /// Returns the addresses of the documents that were changed since this was last called.
+    pub(super) fn take_changed_documents(&self) -> HashSet<String> {
+        std::mem::take(&mut *lock(&self.connection.changed_documents))
     }
 
     /// Waits until a server with a queue has taken in all changes that it was told about. Returns
     /// false if that takes until `deadline`.
     pub(crate) async fn await_marked_changes(&self, deadline: Instant) -> Result<bool> {
         let latest = self.connection.marks_sent.load(Ordering::SeqCst);
+        self.await_mark(latest, deadline).await
+    }
+
+    /// Waits until the server has reported on the mark with the number `latest`, or on a later one.
+    /// Returns false if that takes until `deadline`.
+    pub(crate) async fn await_mark(&self, latest: u64, deadline: Instant) -> Result<bool> {
         let mut reached = self.connection.mark_reached.subscribe();
         let mut exit = self.connection.exit.subscribe();
         let left = deadline.saturating_duration_since(Instant::now());
@@ -1583,6 +1908,8 @@ impl LspClient {
     ///
     /// A server that rejects the method is remembered, see `supports_pull_diagnostics`.
     pub async fn pull_diagnostics(&self, uri: &str) -> Result<()> {
+        let turn = Arc::clone(lock(&self.pulls).entry(uri.to_string()).or_default());
+        let _turn = turn.lock().await;
         let refreshes = self.diagnostic_refreshes();
         let prev_id = self
             .connection
@@ -1678,6 +2005,22 @@ impl LspClient {
         Ok(())
     }
 
+    /// Lets `tsserver` know at once which files are new or back. Where the system cannot watch a whole
+    /// directory tree, as on Linux, it otherwise looks for them a second later, and goes on to
+    /// report until then that they are missing.
+    async fn hasten_tsserver_watchers(&self) {
+        let options = json!({ "watchOptions": { "synchronousWatchDirectory": true } });
+        let params = json!({
+            "command": TSSERVER_REQUEST_COMMAND,
+            "arguments": ["configure", options]
+        });
+        let answer = self.request("workspace/executeCommand", params).await;
+        if let Err(err) = answer {
+            self.logger
+                .warn("lsp:client", &format!("new files are noticed late: {err}"));
+        }
+    }
+
     /// Makes `tsserver` read the file at `uri` from disk again, which must not be an open document.
     /// Does nothing if the file is not part of a loaded project.
     pub async fn reload_file(&self, uri: &str) -> Result<()> {
@@ -1709,13 +2052,7 @@ impl LspClient {
                 let used = self.used_typescript().await?;
                 Box::new(move || typescript_problem(&trust.typescript()?, used.as_deref()))
             }
-            Language::Rust
-            | Language::Go
-            | Language::Java
-            | Language::Kotlin
-            | Language::CSharp
-            | Language::C
-            | Language::Cpp => return Ok(None),
+            _ => return Ok(None),
         };
         // Looks at the file system every time, because packages may be installed at any time.
         Ok(tokio::task::spawn_blocking(find)
@@ -1927,7 +2264,12 @@ impl LspClient {
 
     /// Asks what has to change to give the symbol at `pos` another name. Changes nothing.
     pub async fn rename(&self, uri: &str, pos: Position, new_name: &str) -> Result<Value> {
-        self.request_within(
+        if self.language == Language::PowerShell {
+            let reason = "the language server for powershell only renames within one file, which \
+                          would leave the others as they are";
+            return Err(CallwakeError::Refused(reason.to_string()));
+        }
+        let renamed = self.request_within(
             "textDocument/rename",
             json!({
                 "textDocument": { "uri": uri },
@@ -1935,8 +2277,17 @@ impl LspClient {
                 "newName": new_name
             }),
             REFERENCES_TIMEOUT,
-        )
-        .await
+        );
+        match renamed.await {
+            Err(CallwakeError::LspRpc {
+                code: JSONRPC_ERR_METHOD_NOT_FOUND,
+                ..
+            }) => Err(CallwakeError::Refused(format!(
+                "the language server for {} cannot rename",
+                self.language.display_name()
+            ))),
+            answer => answer,
+        }
     }
 
     /// Asks what has to change when the file `uri` gets the path `new_uri`. Changes nothing. Returns
@@ -1950,12 +2301,27 @@ impl LspClient {
             return Ok(Value::Null);
         }
         let files = json!([{ "oldUri": uri, "newUri": new_uri }]);
-        self.request_within(
-            "workspace/willRenameFiles",
-            json!({ "files": files }),
-            REFERENCES_TIMEOUT,
-        )
-        .await
+        let ask = || {
+            let params = json!({ "files": files });
+            self.request_within("workspace/willRenameFiles", params, REFERENCES_TIMEOUT)
+        };
+        let is_metals = self.progress().signal() == ReadinessSignal::CompileRequest;
+        if is_metals {
+            self.renew_index().await;
+        }
+        let mut answer = ask().await?;
+        if is_metals {
+            // It reads what the compiler has found out a moment after that has ended, and leaves out
+            // the files that it has not got to.
+            for _ in 0..scala::MAX_REPEATED_ANSWERS {
+                sleep(scala::REPEAT_DELAY).await;
+                let previous = std::mem::replace(&mut answer, ask().await?);
+                if answer == previous {
+                    break;
+                }
+            }
+        }
+        Ok(answer)
     }
 
     /// Asks how to add missing imports to a file or to remove unused ones. Changes nothing. Returns
@@ -2136,14 +2502,53 @@ impl LspClient {
         Ok(json!({ "changes": changes }))
     }
 
-    pub async fn document_symbol(&self, uri: &str) -> Result<Value> {
-        self.request(
-            "textDocument/documentSymbol",
-            json!({
-                "textDocument": { "uri": uri }
-            }),
-        )
-        .await
+    /// Returns the symbols of a document in `language`, with the names that they have in its code.
+    /// The ones in its `text` are only needed for components of Vue.
+    pub async fn document_symbol(
+        &self,
+        uri: &str,
+        language: Language,
+        text: Option<&str>,
+    ) -> Result<Value> {
+        let mut symbols = match text {
+            Some(text) if language == Language::Vue => self.symbols_of_scripts(text).await?,
+            _ => {
+                let params = json!({ "textDocument": { "uri": uri } });
+                self.request("textDocument/documentSymbol", params).await?
+            }
+        };
+        tidy(&mut symbols, language);
+        Ok(symbols)
+    }
+
+    /// Returns the symbols in the scripts of a component, for a server that does not list them. It is
+    /// shown a document that only has the scripts, each where it is in `text`.
+    async fn symbols_of_scripts(&self, text: &str) -> Result<Value> {
+        /// Closes the document, whatever happens.
+        struct Shown<'a>(&'a Connection, Value);
+
+        impl Drop for Shown<'_> {
+            fn drop(&mut self) {
+                let params = json!({ "textDocument": self.1 });
+                let close = json!({
+                    "jsonrpc": "2.0", "method": "textDocument/didClose", "params": params
+                });
+                let _ = self.0.send(&close, None);
+            }
+        }
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let (scripts, language_id) = only_scripts(text);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let uri = format!("untitled:{SCRIPTS_DOCUMENT}-{number}");
+        let shown = Shown(&self.connection, json!({ "uri": uri }));
+        let document = json!({
+            "uri": uri, "languageId": language_id, "version": 1, "text": scripts
+        });
+        self.notify("textDocument/didOpen", json!({ "textDocument": document }))
+            .await?;
+        let params = json!({ "textDocument": shown.1 });
+        self.request("textDocument/documentSymbol", params).await
     }
 
     /// Fails all requests in progress and gracefully shuts down the child language server
@@ -2160,8 +2565,13 @@ impl LspClient {
         }
 
         self.stop.send_replace(true);
+        self.wait_until_ended(SUPERVISOR_STOP_LIMIT).await;
+    }
+
+    /// Waits until the process has ended, which has to be under way.
+    pub async fn wait_until_ended(&self, limit: Duration) {
         let mut ended = self.ended.clone();
-        let _ = timeout(SUPERVISOR_STOP_LIMIT, ended.wait_for(|ended| *ended)).await;
+        let _ = timeout(limit, ended.wait_for(|ended| *ended)).await;
     }
 }
 
@@ -2212,6 +2622,9 @@ fn dispatch_incoming_message(
                     tracker.on_progress_created(token);
                 }
                 connection.signal_activity();
+            }
+            if method == "window/showMessageRequest" {
+                note_message(connection, &params);
             }
             if method == DIAGNOSTIC_REFRESH_METHOD {
                 if let Ok(mut store) = connection.diagnostics.lock() {
@@ -2265,6 +2678,27 @@ fn progress_token(params: &Value) -> Option<String> {
     }
 }
 
+/// Logs a message for the user, and looks at what it says about loading the project.
+fn note_message(connection: &Connection, params: &Value) {
+    let Some(message) = params["message"].as_str() else {
+        return;
+    };
+    connection
+        .logger
+        .info("lsp:notify", &shorten(message, MAX_LOGGED_CHARS));
+    let is_error = params["type"] == 1;
+    let mut progress = connection.progress.lock();
+    let is_news = progress
+        .as_mut()
+        .is_ok_and(|tracker| tracker.on_log_message(is_error, message));
+    drop(progress);
+    if is_news {
+        // What was built before the project was loaded again does not count anymore.
+        connection.edits_sent.fetch_add(1, Ordering::SeqCst);
+        connection.signal_activity();
+    }
+}
+
 fn handle_notification(method: &str, params: &Value, connection: &Connection) {
     match method {
         "textDocument/publishDiagnostics" => {
@@ -2272,6 +2706,11 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
                 return;
             };
             if let Some(number) = java::marked_change(raw_uri) {
+                let latest = &connection.mark_reached;
+                latest.send_modify(|reached| *reached = number.max(*reached));
+                return;
+            }
+            if let Some(number) = elixir::reported_fence(raw_uri, params) {
                 let latest = &connection.mark_reached;
                 latest.send_modify(|reached| *reached = number.max(*reached));
                 return;
@@ -2303,7 +2742,9 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
             let kind = params["value"]["kind"].as_str().unwrap_or_default();
             let title = params["value"]["title"].as_str().unwrap_or_default();
             if let Ok(mut tracker) = connection.progress.lock() {
-                tracker.on_progress(token, kind, title);
+                if !tracker.on_load_failure(&token, &params["value"]) {
+                    tracker.on_progress(token, kind, title);
+                }
             }
             connection.signal_activity();
         }
@@ -2317,11 +2758,22 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
             drop(files);
             connection.signal_activity();
         }
+        dart::LABELS_METHOD => {
+            let uri = params["uri"].as_str().unwrap_or_default();
+            let uri = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
+            lock(&connection.analyzed_documents).insert(uri);
+            connection.signal_activity();
+        }
         java::STATUS_METHOD => {
             if let Ok(mut tracker) = connection.progress.lock() {
                 tracker.on_language_status(params);
             }
             connection.signal_activity();
+        }
+        ruby::FENCE_METHOD => {
+            let number = params.as_u64().unwrap_or_default();
+            let latest = &connection.mark_reached;
+            latest.send_modify(|reached| *reached = number.max(*reached));
         }
         PROJECTS_LOADED_METHOD => {
             if let Ok(mut tracker) = connection.progress.lock() {
@@ -2342,16 +2794,14 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
             connection.signal_activity();
         }
         "window/logMessage" | "window/showMessage" => {
-            if let Some(m) = params.get("message").and_then(Value::as_str) {
-                connection.logger.info("lsp:notify", m);
-                let ended_loading = connection
-                    .progress
-                    .lock()
-                    .is_ok_and(|mut tracker| tracker.on_log_message(params["type"] == 1, m));
-                if ended_loading {
-                    connection.signal_activity();
-                }
+            let shown = params["message"].as_str().filter(|_| params["type"] == 1);
+            if let Some(message) = shown.filter(|_| method == "window/showMessage") {
+                let edits = connection.edits_sent.load(Ordering::SeqCst);
+                let message: Vec<&str> = message.split_whitespace().collect();
+                let message = shorten(&message.join(" "), MAX_SHOWN_CHARS).into_owned();
+                *lock(&connection.shown_error) = Some((edits, message));
             }
+            note_message(connection, params);
         }
         _ => {}
     }

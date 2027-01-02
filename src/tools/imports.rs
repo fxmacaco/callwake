@@ -191,6 +191,17 @@ impl Fixer<'_> {
     async fn files_of(&self, target: &CheckTarget) -> Result<Vec<PathBuf>> {
         let units = target.units.iter();
         let mut files: Vec<PathBuf> = units.flat_map(|unit| unit.files.clone()).collect();
+        let languages = files.iter().map(|file| Language::from_path(file));
+        let unknown = languages
+            .flatten()
+            .find(|language| !knows_imports(*language));
+        files.retain(|file| Language::from_path(file).is_ok_and(knows_imports));
+        if let Some(language) = unknown.filter(|_| files.is_empty()) {
+            return Err(refused(format!(
+                "nothing tells how imports have to be corrected in {}",
+                language.display_name()
+            )));
+        }
         if files.len() > 1 {
             let mut target = target.clone();
             target.with_hints = true;
@@ -198,7 +209,7 @@ impl Fixer<'_> {
             let summary = execute_check_on(self.backend, &target).await?;
             let mut found = BTreeSet::new();
             for item in &summary.diagnostics {
-                if item.severity == DiagnosticSeverity::Error || is_about_unused(item) {
+                if item.is_failure() || is_about_unused(item) {
                     found.insert(item.uri.as_str());
                 }
             }
@@ -347,7 +358,7 @@ impl Fixer<'_> {
         }
         let mut problems = summary.diagnostics;
         problems.retain(|item| match is_missing {
-            true => item.severity == DiagnosticSeverity::Error,
+            true => item.is_failure(),
             false => is_about_unused(item),
         });
         problems.truncate(MAX_PROBLEMS);
@@ -543,6 +554,22 @@ fn copy(edits: &[TextEdit]) -> Vec<TextEdit> {
     edits.iter().map(copy).collect()
 }
 
+/// Returns true if there is a server that can correct the imports of a file in this language.
+fn knows_imports(language: Language) -> bool {
+    !matches!(
+        language,
+        Language::Lua
+            | Language::Luau
+            | Language::Elixir
+            | Language::Swift
+            | Language::Zig
+            | Language::Ruby
+            | Language::PowerShell
+            | Language::Bash
+            | Language::Custom(_)
+    )
+}
+
 fn is_about_unused(item: &DiagnosticItem) -> bool {
     let code = item.code.as_deref().unwrap_or_default();
     let words = [
@@ -639,7 +666,7 @@ fn find_imports(text: &str, language: Language) -> Vec<Import> {
         let line = &code[at..line_end];
         let start = at + line.len() - line.trim_start().len();
         let import = match language {
-            Language::TypeScript | Language::JavaScript => script_import(text, &code, start),
+            _ if language.is_script() => script_import(text, &code, start),
             Language::Python => python_import_at(text, &code, start),
             Language::Rust => rust_import(text, &code, start),
             Language::Go => go_import(text, &code, start),
@@ -656,6 +683,11 @@ fn find_imports(text: &str, language: Language) -> Vec<Import> {
                     names: vec![words(line)],
                 })
             }
+            Language::Dart => dart_import(text, &code, start),
+            Language::Php => php_import(text, &code, start),
+            Language::Scala => scala_import(text, &code, start),
+            Language::Swift => swift_import(text, &code, start),
+            _ => None,
         };
         at = line_end;
         if let Some(import) = import {
@@ -845,6 +877,85 @@ fn csharp_import(text: &str, code: &str, start: usize) -> Option<Import> {
     })
 }
 
+/// `import 'cart.dart' as cart show Cart;`, and the same with `export`.
+fn dart_import(text: &str, code: &str, start: usize) -> Option<Import> {
+    let statement = &code[start..];
+    after_word(statement, "import").or_else(|| after_word(statement, "export"))?;
+    let end = start + statement.find(';')? + 1;
+    Some(Import {
+        start,
+        end,
+        names: vec![words(&text[start..end - 1])],
+    })
+}
+
+/// `use Shop\Cart;`, `use Shop\{Cart, Price as P};` and `use function Shop\total;`, but not a trait
+/// in a class or the variables of a function.
+fn php_import(text: &str, code: &str, start: usize) -> Option<Import> {
+    let is_top = start == 0 || code[..start].ends_with('\n');
+    let rest = after_word(&code[start..], "use").filter(|_| is_top)?;
+    let end = start + code[start..].find(';')? + 1;
+    let statement = words(&text[start + code[start..].len() - rest.len()..end - 1]);
+    let (kind, list) = ["function ", "const "]
+        .iter()
+        .find_map(|kind| Some((*kind, statement.strip_prefix(kind)?)))
+        .unwrap_or(("", &statement));
+    let (prefix, names) = match list.split_once('{') {
+        Some((prefix, names)) => (prefix.trim(), names.trim_end_matches('}')),
+        None => ("", list),
+    };
+    let names = names.split(',').map(str::trim);
+    let names = names.filter(|name| !name.is_empty()).map(|name| {
+        let name = format!("{prefix}{name}");
+        format!("use {kind}{}", name.trim_start_matches('\\'))
+    });
+    Some(Import {
+        start,
+        end,
+        names: names.collect(),
+    })
+}
+
+/// `import shop.{Cart, Price as P}`, which may take several lines.
+fn scala_import(text: &str, code: &str, start: usize) -> Option<Import> {
+    let statement = &code[start..];
+    let rest = after_word(statement, "import")?;
+    let line = rest.find('\n').unwrap_or(rest.len());
+    let length = match rest.find('{').filter(|open| *open < line) {
+        Some(open) => open + rest[open..].find('}')? + 1,
+        None => rest[..line].trim_end().len(),
+    };
+    let end = start + statement.len() - rest.len() + length;
+    let inner = words(&text[end - length..end]);
+    let names = match inner.split_once('{') {
+        Some((prefix, names)) => {
+            let names = names.trim_end_matches('}').split(',').map(str::trim);
+            let names = names.filter(|name| !name.is_empty());
+            names.map(|name| format!("import {prefix}{name}")).collect()
+        }
+        None => inner
+            .split(',')
+            .map(|name| format!("import {}", name.trim()))
+            .collect(),
+    };
+    Some(Import { start, end, names })
+}
+
+/// `import Foundation` and `@testable import Shop`.
+fn swift_import(text: &str, code: &str, start: usize) -> Option<Import> {
+    let line = code[start..].lines().next()?.trim_end();
+    let is_mark = |word: &&str| {
+        let levels = ["public", "package", "internal", "private", "fileprivate"];
+        word.starts_with('@') || levels.contains(word)
+    };
+    let mut rest = line.split_whitespace().skip_while(is_mark);
+    (rest.next()? == "import").then(|| Import {
+        start,
+        end: start + line.len(),
+        names: vec![words(&text[start..start + line.len()])],
+    })
+}
+
 /// Returns the name that an import in the notation of [`Import::names`] defines, unless it is there
 /// for others to import it from here.
 fn python_binding(import: &str) -> Option<&str> {
@@ -990,6 +1101,33 @@ mod tests {
 
     fn imports(text: &str, language: Language) -> Vec<String> {
         imports_of(text, language).into_iter().collect()
+    }
+
+    #[test]
+    fn languages_without_imports_to_correct_are_left_alone() {
+        for language in [
+            Language::Lua,
+            Language::Luau,
+            Language::Elixir,
+            Language::Swift,
+            Language::Zig,
+            Language::Ruby,
+            Language::PowerShell,
+            Language::Bash,
+        ] {
+            assert!(!knows_imports(language), "{language:?}");
+        }
+        for language in [
+            Language::TypeScript,
+            Language::Python,
+            Language::Dart,
+            Language::Php,
+            Language::Vue,
+            Language::Svelte,
+            Language::Scala,
+        ] {
+            assert!(knows_imports(language), "{language:?}");
+        }
     }
 
     #[test]

@@ -2,13 +2,19 @@
 
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tokio::time::timeout;
 
 use crate::daemon::root::Language;
-use crate::error::{CallwakeError, Result};
+use crate::error::{CallwakeError, DaemonError, Result};
 use crate::lsp::client::LspClient;
+use crate::lsp::components::missing_packages;
+use crate::lsp::diagnostics::QueryTarget;
+use crate::lsp::java::OUTSIDE_SOURCES;
 use crate::lsp::readiness::{QueryScope, ReadinessSignal};
+use crate::lsp::uri::{normalize_uri, uri_to_path};
 use crate::lsp::verdict::Verdict;
+use crate::lsp::{dart, javascript, python};
 
 /// Extra time for a push that trails a pull response or the end of background work.
 const TRAILING_PUSH_GRACE: Duration = Duration::from_millis(250);
@@ -53,20 +59,30 @@ impl WaitLimits {
                 // Restores packages, if that was not done yet.
                 Language::CSharp => 40,
                 Language::TypeScript | Language::JavaScript | Language::Python => 15,
+                Language::Vue | Language::Svelte | Language::Luau | Language::Bash => 15,
+                Language::Dart | Language::Php | Language::Lua | Language::PowerShell => 20,
+                Language::Ruby | Language::Zig | Language::Custom(_) => 30,
+                // Run the build of the project, which may download its libraries first.
+                Language::Elixir | Language::Scala | Language::Swift => 45,
             }))
     }
 
     pub fn for_diagnostics(&self, language: Language) -> DiagnosticsWait {
         DiagnosticsWait {
             push: match language {
-                // Runs `go list` first if a file is new or gone, which takes seconds.
-                Language::Go => self.push * 5,
+                // Runs `go list` first if a file is new or gone, which takes seconds. Of a server
+                // that the user has added, nothing is known.
+                Language::Go | Language::Custom(_) => self.push * 5,
                 _ => self.push,
             },
             cold_start: self.cold_start(language),
         }
     }
 }
+
+pub(crate) const STILL_ANALYZING: &str = "the language server is still analyzing the project";
+pub(crate) const NO_REPORT: &str =
+    "the language server has not reported on this version of the file";
 
 /// Upper bounds on how long `check` waits for diagnostics.
 #[derive(Debug, Clone, Copy)]
@@ -222,7 +238,7 @@ impl Observation {
         if answered && (!self.session_published || settled_after_sync) {
             return Verdict::complete();
         }
-        Verdict::partial("the language server has not reported on this version of the file")
+        Verdict::partial(NO_REPORT)
     }
 
     fn is_empty(&self) -> bool {
@@ -238,6 +254,12 @@ impl Observation {
     }
 }
 
+fn not_applied(problem: &str) -> Verdict {
+    Verdict::partial(format!(
+        "the project configuration is not applied as written: {problem}"
+    ))
+}
+
 impl LspClient {
     /// Refreshes pulled diagnostics and waits, within bounds, for pushed diagnostics that
     /// cover `target`. Wakes on server activity instead of polling.
@@ -249,19 +271,57 @@ impl LspClient {
         target: &DiagnosticsTarget<'_>,
         wait: &DiagnosticsWait,
     ) -> Result<Verdict> {
+        self.check_connection()?;
         let mut verdict = self.settle_analyzed(target, wait).await?;
+        if let (Language::Custom(custom), Some(NO_REPORT)) =
+            (self.language(), verdict.reason.as_deref())
+        {
+            verdict.reason = Some(format!(
+                "{NO_REPORT}. If it never does for files without problems, see \
+                 'reports_before_answers' for [languages.{}]",
+                custom.name
+            ));
+        }
         if verdict.is_complete() {
-            if let Some(problem) = self.progress().import_problem() {
+            if let Some(shown) = self.shown_error() {
+                return Ok(Verdict::partial(format!(
+                    "the language server says: {shown}"
+                )));
+            }
+            let packages = || missing_packages(&uri_to_path(target.uri).ok()?);
+            if let Some(problem) = self.progress().import_problem().or(self.gap()) {
                 verdict = Verdict::partial(problem.to_string());
+            } else if let Some(problem) = packages() {
+                verdict = Verdict::partial(problem);
             } else if let Some(problem) = self.config_problem(target.uri).await? {
-                verdict = Verdict::partial(format!(
-                    "the project configuration is not applied as written: {problem}"
-                ));
+                verdict = not_applied(&problem);
             } else if let Some(problem) = self.tools_problem().await? {
                 verdict = Verdict::partial(problem);
+            } else if !target.workspace_wide {
+                if let Some(reason) = self.why_unseen(target.uri).await? {
+                    verdict = Verdict::partial(reason);
+                }
             }
         }
         Ok(verdict)
+    }
+
+    /// Returns why the server would not say so if there were errors in the file at `uri`.
+    async fn why_unseen(&self, uri: &str) -> Result<Option<&'static str>> {
+        Ok(match self.language() {
+            Language::Python => {
+                let (file, root) = (uri_to_path(uri)?, self.plain_root()?);
+                let find = move || python::Sources::of(&root).ignores(&file);
+                let found = tokio::task::spawn_blocking(find).await;
+                let is_ignored = found.map_err(DaemonError::BackgroundTask)?;
+                is_ignored.then_some(python::IGNORED)
+            }
+            Language::Kotlin if self.is_outside_kotlin_sources(uri).await? => Some(OUTSIDE_SOURCES),
+            Language::CSharp if self.is_in_no_csharp_project(uri).await? => {
+                Some("no project includes this file, so only its syntax was checked")
+            }
+            _ => None,
+        })
     }
 
     /// Returns why the server analyzes the project under other rules than its command line
@@ -270,8 +330,20 @@ impl LspClient {
         if let Some(problem) = self.progress().config_problem() {
             return Ok(Some(problem.to_string()));
         }
+        if self.language() == Language::Svelte {
+            let (file, root) = (uri_to_path(uri)?, self.diagnostics_root().to_path_buf());
+            let find = move || javascript::config_problem(&file, &root);
+            let found = tokio::task::spawn_blocking(find).await;
+            return Ok(found.map_err(DaemonError::BackgroundTask)?);
+        }
         if self.progress().signal() == ReadinessSignal::OnDemand {
             return self.published_config_problem(uri).await;
+        }
+        let failed = self.progress().failed_projects().clone();
+        if !failed.is_empty() {
+            let file = uri_to_path(uri)?;
+            let found = tokio::task::spawn_blocking(move || failed.problem_for(&file)).await;
+            return Ok(found.map_err(DaemonError::BackgroundTask)?);
         }
         if !self.capabilities().tsserver_requests {
             return Ok(None);
@@ -291,6 +363,13 @@ impl LspClient {
         wait: &DiagnosticsWait,
     ) -> Result<Verdict> {
         let still_loading = || Verdict::partial("the language server is still loading the project");
+        let done_if = |is_done: bool| {
+            if is_done {
+                Verdict::complete()
+            } else {
+                Verdict::partial(STILL_ANALYZING)
+            }
+        };
         let started = Instant::now();
         // Reports made before the project is loaded lack most errors and contain false ones.
         let deadline = started + wait.cold_start;
@@ -298,9 +377,31 @@ impl LspClient {
             return Ok(still_loading());
         }
 
+        if let Language::Custom(custom) = self.language() {
+            if custom.reports_before_answers {
+                return self.settle_silent(target.uri, deadline).await;
+            }
+        }
         match self.progress().signal() {
             ReadinessSignal::ServiceReady => return self.settle_java(target.uri, deadline).await,
             ReadinessSignal::EveryVersion => return self.settle_clangd(target, deadline).await,
+            ReadinessSignal::AnalysisRequest => {
+                if !self.settle_dart(deadline).await? {
+                    return Ok(done_if(false));
+                }
+                if target.workspace_wide || self.looks_at_dart_file(target.uri, deadline).await? {
+                    return Ok(done_if(true));
+                }
+                return Ok(Verdict::partial(dart::NOT_ANALYZED));
+            }
+            ReadinessSignal::BuildOnSave => return self.settle_expert(target.uri, deadline).await,
+            ReadinessSignal::CompileRequest => {
+                return self.settle_metals(target.uri, deadline).await
+            }
+            ReadinessSignal::Fence => return Ok(done_if(self.pass_sorbet_fence(deadline).await?)),
+            ReadinessSignal::IndexRequest => {
+                return self.settle_sourcekit(target.uri, deadline).await
+            }
             ReadinessSignal::WorkspaceImport if !self.settle_kotlin(deadline).await? => {
                 return Ok(still_loading())
             }
@@ -363,7 +464,7 @@ impl LspClient {
                 let published = store.has_push(target.uri);
                 let will_push = match progress.signal() {
                     // Pyright reports on every version of an open document.
-                    ReadinessSignal::SourceScan => true,
+                    ReadinessSignal::SourceScan | ReadinessSignal::ScriptScan => true,
                     // TypeScript servers stay silent if a clean document stays clean.
                     ReadinessSignal::ProjectLoad => !published || self.supports_pull_diagnostics(),
                     ReadinessSignal::ServerStatus
@@ -372,6 +473,12 @@ impl LspClient {
                     | ReadinessSignal::ProjectsLoaded
                     | ReadinessSignal::WorkspaceImport
                     | ReadinessSignal::EveryVersion
+                    | ReadinessSignal::FinalPulls
+                    | ReadinessSignal::AnalysisRequest
+                    | ReadinessSignal::BuildOnSave
+                    | ReadinessSignal::CompileRequest
+                    | ReadinessSignal::IndexRequest
+                    | ReadinessSignal::Fence
                     | ReadinessSignal::ProgressOnly => false,
                 };
                 let observation = Observation {
@@ -406,8 +513,17 @@ impl LspClient {
                 continue;
             }
 
-            let remaining = observation
-                .deadline(started, wait)
+            let mut until = observation.deadline(started, wait);
+            if let (Some(at), Some((problem, since))) = (until, progress.load_failure()) {
+                // Only the first reports say what is wrong, the server finds nothing else.
+                let is_known = since < target.sent_at;
+                let end = target.sent_at + wait.push / if is_known { 50 } else { 5 };
+                if end <= Instant::now() {
+                    return Ok(not_applied(problem));
+                }
+                until = Some(at.min(end));
+            }
+            let remaining = until
                 .map(|at| at.saturating_duration_since(Instant::now()))
                 .filter(|left| !left.is_zero());
             let Some(remaining) = remaining else {
@@ -417,6 +533,62 @@ impl LspClient {
         }
     }
 
+    /// Waits for a server that says nothing about files without problems.
+    ///
+    /// Some say nothing either if a problem is gone because a file is what it was before, as the one
+    /// of Gleam does. What it has not repeated since the last edit may be wrong, and only a new
+    /// server can tell.
+    async fn settle_silent(&self, uri: &str, deadline: Instant) -> Result<Verdict> {
+        let edited_at = self.edited_at();
+        if !self.pass_answer(uri, deadline).await? {
+            return Ok(Verdict::partial(STILL_ANALYZING));
+        }
+        let own = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
+        if self.lock_diagnostics()?.has_reports_until(&own, edited_at) {
+            return Err(self.give_up("it did not say whether its old reports are still right"));
+        }
+        Ok(match self.obstacle_elsewhere(uri, |_| true)? {
+            Some(obstacle) => Verdict::partial(obstacle),
+            None => Verdict::complete(),
+        })
+    }
+
+    /// Waits for the answer to a request about `uri`. Returns false if there is none in time.
+    async fn pass_answer(&self, uri: &str, deadline: Instant) -> Result<bool> {
+        let params = json!({ "textDocument": { "uri": uri } });
+        let limit = deadline.saturating_duration_since(Instant::now());
+        let method = "textDocument/documentSymbol";
+        match self.request_within(method, params, limit).await {
+            // Servers refuse what they do not know as soon as it is its turn, too.
+            Ok(_) | Err(CallwakeError::LspRpc { .. }) => Ok(true),
+            Err(CallwakeError::Timeout(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns why errors in `uri` may be missing if there are none: a compiler that stops at the
+    /// errors in some files does not get to all others.
+    pub(crate) fn obstacle_elsewhere(
+        &self,
+        uri: &str,
+        holds_up_others: fn(&str) -> bool,
+    ) -> Result<Option<String>> {
+        let uri = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
+        let store = self.lock_diagnostics()?;
+        if store.has_push_errors(&uri) {
+            return Ok(None);
+        }
+        let errors = store.errors_outside(QueryTarget::File(&uri));
+        let first = errors.iter().find(|error| holds_up_others(&error.uri));
+        Ok(first.map(|error| {
+            format!(
+                "errors in other files keep the compiler from looking at all of this one: {}:{}",
+                error.uri.rsplit('/').next().unwrap_or(&error.uri),
+                error.range.start.line + 1
+            )
+        }))
+    }
+
     /// Pulls diagnostics when the server supports it. Failures other than the death of
     /// the server leave pushed diagnostics as the only source.
     async fn refresh_pull(&self, uri: &str) -> Result<PullOutcome> {
@@ -424,7 +596,11 @@ impl LspClient {
             return Ok(PullOutcome::Unavailable);
         }
         let is_tsserver = self.capabilities().tsserver_requests;
-        let complete = is_tsserver || self.progress().signal() == ReadinessSignal::OnDemand;
+        let complete = is_tsserver
+            || matches!(
+                self.progress().signal(),
+                ReadinessSignal::OnDemand | ReadinessSignal::FinalPulls
+            );
         let pulled = if is_tsserver {
             self.pull_tsserver_diagnostics(uri).await
         } else {

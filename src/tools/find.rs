@@ -17,7 +17,7 @@ use crate::daemon::root::Language;
 use crate::error::{CallwakeError, Result};
 use crate::lsp::fuzzy::{strongest_mention, Mention};
 use crate::lsp::masking::mask_non_code;
-use crate::tools::outline::{format_lines, is_name, render_symbol, symbols_of_all, OutlineSymbol};
+use crate::tools::outline::{format_lines, render_symbol, symbols_of_all, OutlineSymbol, Word};
 use crate::tools::path_filter::is_production_path;
 use crate::tools::sources::read_source_files;
 use crate::tools::{
@@ -181,6 +181,13 @@ pub async fn execute_find(
     Ok(summary)
 }
 
+/// Returns true if `name` can be a name in some language: `total`, `valid?`, `Get-Total`.
+fn is_name(name: &str) -> bool {
+    let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '~' | '-' | '@');
+    let name = name.strip_suffix(['?', '!']).unwrap_or(name);
+    !name.is_empty() && name.chars().all(is_part)
+}
+
 /// Splits `Cart.total` and `Cart::total` into what the name is in and the name itself.
 fn split_name(name: &str) -> (Option<&str>, &str) {
     let name = name.trim().trim_end_matches("()");
@@ -222,7 +229,13 @@ fn similar_names(scope: &Path, root: &Path, word: &str) -> Vec<String> {
         let mut names: HashMap<String, usize> = HashMap::new();
         if let Ok(language) = Language::from_path(path) {
             let code = mask_non_code(&text, language);
-            let is_part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+            let more = match language {
+                Language::PowerShell | Language::Bash => "-",
+                Language::Ruby | Language::Elixir => "?!",
+                _ => "",
+            };
+            let is_part =
+                |c: char| c.is_alphanumeric() || matches!(c, '_' | '$') || more.contains(c);
             for name in code.split(|c| !is_part(c)) {
                 if is_similar(&name.to_lowercase(), word) {
                     *names.entry(name.to_string()).or_default() += 1;
@@ -308,6 +321,7 @@ impl Search<'_> {
             if candidate.mention == Mention::Definition {
                 let line = candidate.line + 1;
                 let symbol = OutlineSymbol {
+                    word: Word::default(),
                     name: self.word.to_string(),
                     kind: "text".to_string(),
                     detail: None,
@@ -337,7 +351,8 @@ impl Search<'_> {
                     names.any(|full| contains_word(full, name))
                 };
                 let container = self.container;
-                if symbol.bare_name() == self.word
+                // `log::info` is one name in scripts for Bash.
+                if (symbol.bare_name() == self.word || symbol.bare_name() == self.summary.name)
                     && container.is_none_or(|name| is_in(name) || is_part(name))
                 {
                     let definition = self.definition(candidate, symbol, around);
@@ -510,10 +525,12 @@ mod tests {
             ("shop::Cart::total", (Some("Cart"), "total")),
             ("Cart#total", (Some("Cart"), "total")),
             (".total", (None, "total")),
+            ("Get-Total", (None, "Get-Total")),
+            ("Cart.valid?", (Some("Cart"), "valid?")),
         ] {
             assert_eq!(split_name(name), expected);
         }
-        assert!(is_name("$_total1"));
+        assert!(is_name("$_total1") && is_name("Get-Total") && is_name("valid?"));
         assert!(!is_name("") && !is_name("a b") && !is_name("a(b"));
     }
 

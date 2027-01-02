@@ -96,7 +96,7 @@ pub fn resolve_symbol(
     let qualified = nearest_declared(&declared, line_hint, |declared| {
         let start = declared.name.len().checked_sub(symbol.len())?;
         let is_suffix = declared.name.ends_with(symbol)
-            && has_word_boundaries(declared.name, start, declared.name.len(), symbol);
+            && has_word_boundaries(declared.name, start, declared.name.len(), symbol, language);
         is_suffix.then_some(occurrences.as_slice())
     });
     if let Some(at) = qualified.or_else(|| best_occurrence(&occurrences, line_hint)) {
@@ -168,11 +168,13 @@ pub fn strongest_mention(
     let mentions = source.occurrences(symbol).into_iter().map(|occurrence| {
         let at = occurrence.at;
         let line = code.get(at.line as usize).copied().unwrap_or_default();
+        let is_function = || {
+            let end = at.byte_col + symbol.len();
+            looks_like_typed_function(line, at.byte_col, end, language)
+        };
         let mention = if !occurrence.in_code {
             Mention::Text
-        } else if occurrence.is_declaration
-            || looks_like_typed_function(line, at.byte_col, at.byte_col + symbol.len(), language)
-        {
+        } else if occurrence.is_declaration || is_function() {
             Mention::Definition
         } else {
             Mention::Use
@@ -257,22 +259,13 @@ pub fn defined_names(content: &str, language: Language) -> Vec<(String, u32)> {
     let mut names = Vec::new();
     let mut line_start = 0;
     for (index, line) in (0u32..).zip(code.split('\n')) {
-        let mut rest = 0;
-        while let Some(start) = line[rest..].find(is_ident_char).map(|at| rest + at) {
-            let length = line[start..].find(|c| !is_ident_char(c));
-            let end = length.map_or(line.len(), |length| start + length);
-            rest = end;
-            let name = &line[start..end];
+        for (start, name) in names_in(line, language) {
+            let end = start + name.len();
             if name.starts_with(|c: char| c.is_ascii_digit()) || KEYWORDS.contains(&name) {
                 continue;
             }
-            let is_member = || {
-                is_script(language)
-                    && looks_like_member(&code, line_start + start, line_start + end)
-            };
-            if looks_like_declaration(line, start)
+            if looks_defined(&code, line_start, line, start, end, language)
                 || looks_like_typed_function(line, start, end, language)
-                || is_member()
             {
                 names.push((name.to_string(), index));
             }
@@ -280,6 +273,287 @@ pub fn defined_names(content: &str, language: Language) -> Vec<(String, u32)> {
         line_start += line.len() + 1;
     }
     names
+}
+
+/// Returns the names in `line`, as [`defined_names`] would spell them, with where they start.
+pub fn names_in(line: &str, language: Language) -> impl Iterator<Item = (usize, &str)> {
+    let mut rest = 0;
+    std::iter::from_fn(move || {
+        let start = line[rest..].find(|c| is_name_char(c, language))? + rest;
+        let end = name_end(line, start, language);
+        rest = end;
+        Some((start, &line[start..end]))
+    })
+}
+
+/// Returns true if the name at `start..end` of `line`, which starts at `line_start` of the masked
+/// `code`, looks like it is defined there.
+fn looks_defined(
+    code: &str,
+    line_start: usize,
+    line: &str,
+    start: usize,
+    end: usize,
+    language: Language,
+) -> bool {
+    if !uses_common_keywords(language) {
+        return is_defined_at(line, start, end, language);
+    }
+    looks_like_declaration(line, start)
+        || (is_script(language) && looks_like_member(code, line_start + start, line_start + end))
+}
+
+/// Returns true if [`looks_like_declaration`] is made for `language`.
+fn uses_common_keywords(language: Language) -> bool {
+    matches!(
+        language,
+        Language::TypeScript
+            | Language::JavaScript
+            | Language::Vue
+            | Language::Svelte
+            | Language::Python
+            | Language::Rust
+            | Language::Go
+            | Language::Java
+            | Language::Kotlin
+            | Language::CSharp
+            | Language::C
+            | Language::Cpp
+    )
+}
+
+/// Returns the end of the name that starts at `start` of `line`.
+fn name_end(line: &str, start: usize, language: Language) -> usize {
+    let rest = &line[start..];
+    let mut end = rest
+        .find(|c| !is_name_char(c, language))
+        .unwrap_or(rest.len());
+    match language {
+        // `empty?` and `save!`, but not `a != b`.
+        Language::Ruby | Language::Elixir => {
+            let has_mark = rest[end..].starts_with(['?', '!']) && end > 0;
+            let after = rest.get(end + 1..).unwrap_or_default();
+            if has_mark && !after.starts_with(['=', '~', '?', '!']) {
+                end += 1;
+            }
+        }
+        // `Get-Cart`, but not `$a -b`.
+        Language::PowerShell | Language::Bash => {
+            while let Some(more) = rest[end..].strip_prefix('-') {
+                let part = more.find(|c| !is_name_char(c, language));
+                let part = part.unwrap_or(more.len());
+                if part == 0 || end == 0 {
+                    break;
+                }
+                end += 1 + part;
+            }
+        }
+        _ => {}
+    }
+    start + end
+}
+
+/// Returns true if `c` can be a part of any name in `language`.
+fn is_name_char(c: char, language: Language) -> bool {
+    match language {
+        // It comes before the name of a variable, or stands for something else.
+        Language::Php
+        | Language::PowerShell
+        | Language::Bash
+        | Language::Ruby
+        | Language::Elixir
+        | Language::Lua
+        | Language::Luau
+        | Language::Zig
+        | Language::Swift => c.is_alphanumeric() || c == '_',
+        _ => is_ident_char(c),
+    }
+}
+
+/// Returns true if the name at `start..end` of `line` is defined there, as far as the words around
+/// it tell. This is for languages that [`looks_like_declaration`] does not know.
+fn is_defined_at(line: &str, start: usize, end: usize, language: Language) -> bool {
+    let is_name = |c: char| is_name_char(c, language);
+    let (before, name, after) = (&line[..start], &line[start..end], &line[end..]);
+    let after = after.trim_start();
+    let indented = before.trim_start();
+    // `total` belongs to something in `function Cart.total()` and `def self.total`.
+    let owner = before.trim_end_matches(|c| is_name(c) || ".:".contains(c));
+    let has_owner = before.ends_with(['.', ':']);
+    let prefix = if has_owner { owner } else { before };
+    let prefix = prefix.trim_end();
+    let word = prefix.rsplit(|c| !is_name(c)).next().unwrap_or_default();
+    let is_after = |words: &[&str]| words.contains(&word);
+    let is_assigned = after.starts_with('=') && !after.starts_with("==");
+    match language {
+        Language::Dart => {
+            const MODIFIERS: &[&str] = &["final", "const", "late", "static", "external"];
+            is_after(&[
+                "class",
+                "enum",
+                "mixin",
+                "extension",
+                "typedef",
+                "type",
+                "get",
+                "set",
+                "var",
+            ]) || (is_after(MODIFIERS) && !is_type_of_next(&line[start..]) && is_assigned)
+                // The type may be in front of it.
+                || (MODIFIERS.iter().any(|word| indented.starts_with(&format!("{word} ")))
+                    && !before.contains(['=', '('])
+                    && (is_assigned || after.starts_with(';')))
+                || looks_like_typed_function(line, start, end, language)
+        }
+        Language::Php => {
+            // A property, whose type may be in front of it.
+            let modifier = indented.split_whitespace().next().unwrap_or_default();
+            let is_property = before.ends_with('$')
+                && [
+                    "public",
+                    "protected",
+                    "private",
+                    "var",
+                    "static",
+                    "readonly",
+                ]
+                .contains(&modifier)
+                && !before.contains(['(', '=']);
+            is_property
+                || is_after(&["function", "class", "interface", "trait", "enum", "const"])
+                || (word.is_empty() && prefix.ends_with("function &"))
+        }
+        Language::Lua | Language::Luau => {
+            let is_function = after
+                .strip_prefix('=')
+                .is_some_and(|value| value.trim_start().starts_with("function"));
+            is_after(&["function"])
+                || (!has_owner && is_after(&["local", "type"]))
+                || (is_assigned && (is_function || (before.is_empty() || owner.is_empty())))
+        }
+        Language::Elixir => {
+            // Only the last part of `Shop.Cart` is new.
+            let is_part = line[end..].starts_with('.');
+            (!is_part
+                && is_after(&[
+                    "def",
+                    "defp",
+                    "defmacro",
+                    "defmacrop",
+                    "defguard",
+                    "defguardp",
+                    "defdelegate",
+                    "defmodule",
+                    "defprotocol",
+                    "defexception",
+                ]))
+                || (!has_owner
+                    && ["@type", "@typep", "@opaque", "@callback", "@macrocallback"]
+                        .iter()
+                        .any(|kind| indented.trim_end() == *kind))
+        }
+        Language::Swift => is_after(&[
+            "func",
+            "class",
+            "struct",
+            "enum",
+            "protocol",
+            "extension",
+            "actor",
+            "let",
+            "var",
+            "case",
+            "typealias",
+            "associatedtype",
+            "macro",
+        ]),
+        Language::Zig => {
+            // `*const Cart` and `[]const u8` are types.
+            let is_type = prefix
+                .strip_suffix("const")
+                .is_some_and(|rest| rest.ends_with(['*', ']', ':']));
+            is_after(&["fn", "const", "var"]) && !is_type
+        }
+        Language::Scala => is_after(&[
+            "def", "class", "object", "trait", "enum", "val", "var", "type", "given",
+        ]),
+        Language::Ruby => {
+            let first = indented.split([' ', '(']).next().unwrap_or_default();
+            let is_symbol = before.ends_with(':') && !before.ends_with("::");
+            let makes_methods = first.starts_with("attr_")
+                || ["scope", "define_method", "alias_method", "delegate"].contains(&first);
+            (is_symbol && makes_methods)
+                || is_after(&["def", "class", "module"])
+                || (indented.is_empty() && is_assigned && name.starts_with(char::is_uppercase))
+        }
+        Language::PowerShell => {
+            let is_kind = |kind: &&str| word.eq_ignore_ascii_case(kind);
+            let kinds = [
+                "function",
+                "filter",
+                "workflow",
+                "configuration",
+                "class",
+                "enum",
+            ];
+            let is_method = after.starts_with('(')
+                && line.trim_end().ends_with('{')
+                && (prefix.ends_with(']') || ["static", "hidden"].iter().any(&is_kind));
+            kinds.iter().any(is_kind) || is_method || (is_assigned && matches!(owner, "$"))
+        }
+        Language::Bash => {
+            let is_function = after
+                .strip_prefix('(')
+                .is_some_and(|rest| rest.trim_start().starts_with(')'));
+            is_after(&[
+                "function", "alias", "readonly", "export", "local", "declare",
+            ]) || (indented.is_empty() && (is_function || line[end..].starts_with('=')))
+        }
+        Language::Custom(_) => {
+            const KINDS: &[&str] = &[
+                "def",
+                "defn",
+                "defun",
+                "define",
+                "defmacro",
+                "fn",
+                "fun",
+                "func",
+                "function",
+                "sub",
+                "subroutine",
+                "proc",
+                "procedure",
+                "method",
+                "class",
+                "module",
+                "package",
+                "interface",
+                "trait",
+                "protocol",
+                "type",
+                "struct",
+                "record",
+                "data",
+                "newtype",
+                "enum",
+                "object",
+                "contract",
+                "let",
+                "var",
+                "val",
+                "const",
+                "macro",
+                "rule",
+                "message",
+                "service",
+            ];
+            let is_at_start = before.is_empty()
+                && (after.starts_with(['(', ':']) || is_assigned || after.starts_with("<-"));
+            is_after(KINDS) || is_at_start
+        }
+        _ => false,
+    }
 }
 
 /// Returns true if the identifier at `start..end` of `line` comes after a type and before
@@ -308,6 +582,9 @@ fn looks_like_typed_function(line: &str, start: usize, end: usize, language: Lan
         "not",
         "using",
         "where",
+        "const",
+        "final",
+        "static",
     ];
     let before = line[..start].trim_end();
     let after = line[end..].trim_start();
@@ -323,6 +600,10 @@ fn looks_like_typed_function(line: &str, start: usize, end: usize, language: Lan
             before.contains("fun ") && head.is_some_and(|h| h.chars().all(is_receiver));
         return is_function && after.starts_with('(');
     }
+    // The value of a short function, and not a generic type.
+    if before.ends_with("=>") {
+        return false;
+    }
     let is_member = |after: &str| match language {
         // Properties and generic methods.
         Language::CSharp => after.starts_with(['(', '{', '<']) || after.starts_with("=>"),
@@ -330,7 +611,7 @@ fn looks_like_typed_function(line: &str, start: usize, end: usize, language: Lan
     };
     if !matches!(
         language,
-        Language::Java | Language::CSharp | Language::C | Language::Cpp
+        Language::Java | Language::CSharp | Language::C | Language::Cpp | Language::Dart
     ) {
         return false;
     }
@@ -456,10 +737,12 @@ impl<'a> Source<'a> {
         for ((idx, line), code_line) in self.lines.iter().enumerate().zip(self.code.split('\n')) {
             for (byte_col, _) in line.match_indices(symbol) {
                 let end_col = byte_col + symbol.len();
-                if !has_word_boundaries(line, byte_col, end_col, symbol) {
+                let in_code = code_line.get(byte_col..end_col) == Some(symbol);
+                // In `"$name"`, what comes before the name is not a part of it.
+                let around = if in_code { code_line } else { line };
+                if !has_word_boundaries(around, byte_col, end_col, symbol, self.language) {
                     continue;
                 }
-                let in_code = code_line.get(byte_col..end_col) == Some(symbol);
                 found.push(Occurrence {
                     at: SymbolMatch {
                         line: idx as u32,
@@ -468,13 +751,14 @@ impl<'a> Source<'a> {
                     },
                     in_code,
                     is_declaration: in_code
-                        && (looks_like_declaration(code_line, byte_col)
-                            || is_script(self.language)
-                                && looks_like_member(
-                                    &self.code,
-                                    line_start + byte_col,
-                                    line_start + end_col,
-                                )),
+                        && looks_defined(
+                            &self.code,
+                            line_start,
+                            code_line,
+                            byte_col,
+                            end_col,
+                            self.language,
+                        ),
                 });
             }
             line_start += code_line.len() + 1;
@@ -483,26 +767,33 @@ impl<'a> Source<'a> {
     }
 }
 
-fn has_word_boundaries(line: &str, start: usize, end: usize, symbol: &str) -> bool {
-    let starts_with_ident = symbol.chars().next().is_some_and(is_ident_char);
-    let ends_with_ident = symbol.chars().next_back().is_some_and(is_ident_char);
-
-    if starts_with_ident {
-        if let Some(prev) = line[..start].chars().next_back() {
-            if is_ident_char(prev) {
-                return false;
-            }
+fn has_word_boundaries(
+    line: &str,
+    start: usize,
+    end: usize,
+    symbol: &str,
+    language: Language,
+) -> bool {
+    let is_name = |c: char| is_name_char(c, language);
+    let (before, after) = (&line[..start], &line[end..]);
+    // `Cart` is not a name in `Get-Cart`.
+    let has_hyphens = matches!(language, Language::PowerShell | Language::Bash);
+    if symbol.starts_with(is_name) {
+        let is_part = before.ends_with(is_name)
+            || (has_hyphens
+                && before
+                    .strip_suffix('-')
+                    .is_some_and(|rest| rest.ends_with(is_name)));
+        if is_part {
+            return false;
         }
     }
-
-    if ends_with_ident {
-        if let Some(next) = line[end..].chars().next() {
-            if is_ident_char(next) {
-                return false;
-            }
-        }
+    if symbol.ends_with(is_name) {
+        let last = symbol.rfind(|c| !is_name(c)).map_or(0, |at| {
+            at + symbol[at..].chars().next().map_or(0, char::len_utf8)
+        });
+        return !after.starts_with(is_name) && name_end(line, start + last, language) == end;
     }
-
     true
 }
 
@@ -683,6 +974,77 @@ export const run = (router: Router<any>) => {
             names(kotlin, Language::Kotlin),
             "Price cents Shop total second Prices"
         );
+    }
+
+    #[test]
+    fn names_of_the_other_languages_are_found() {
+        use Language::{Bash, Dart, Elixir, Lua, Luau, Php, PowerShell, Ruby, Scala, Swift, Zig};
+        for (language, text, expected) in [
+            (
+                Dart,
+                "class Price {\n  final int net;\n  int total() => add(net);\n}\n",
+                "Price net total",
+            ),
+            (
+                Php,
+                "<?php\nfinal class Price {\n  public function total(int $a): int { return add($a); }\n}\n",
+                "Price total",
+            ),
+            (
+                Lua,
+                "local M = {}\nfunction M.total(a) return add(a) end\nlocal function tax() end\n",
+                "M total tax",
+            ),
+            (
+                Luau,
+                "type Price = { net: number }\nlocal function tax(a: number) return add(a) end\n",
+                "Price tax",
+            ),
+            (
+                Elixir,
+                "defmodule Shop.Price do\n  def total?(a), do: add(a)\n  defp tax!(a), do: a\nend\n",
+                "total? tax!",
+            ),
+            (
+                Zig,
+                "const std = @import(\"std\");\npub fn total(a: i64) i64 {\n  return add(a);\n}\n",
+                "std total",
+            ),
+            (
+                Scala,
+                "object Price:\n  def total(a: Int) = add(a)\nclass Cart\ntrait Tax\n",
+                "Price total Cart Tax",
+            ),
+            (
+                Ruby,
+                "class Price\n  def total?\n    add(1)\n  end\nend\n",
+                "Price total?",
+            ),
+            (
+                PowerShell,
+                "function Get-Total {\n  Get-Tax 1\n}\n",
+                "Get-Total",
+            ),
+            (Bash, "total() {\n  add 1\n}\nfunction tax {\n  :\n}\n", "total tax"),
+            (
+                Swift,
+                "struct Price {\n  let net: Int\n  func total() -> Int { add(net) }\n}\n",
+                "Price net total",
+            ),
+        ] {
+            let names = defined_names(text, language).into_iter();
+            let names: Vec<String> = names.map(|(name, _)| name).collect();
+            let wanted: Vec<&str> = expected.split(' ').collect();
+            let missing: Vec<_> = wanted
+                .iter()
+                .filter(|name| !names.iter().any(|found| found == *name))
+                .collect();
+            assert!(missing.is_empty(), "{language:?}: {names:?}");
+            assert!(
+                !names.iter().any(|name| ["add", "Get-Tax"].contains(&name.as_str())),
+                "{language:?}: {names:?}"
+            );
+        }
     }
 
     #[test]

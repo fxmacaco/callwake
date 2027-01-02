@@ -1,6 +1,7 @@
 //! Path confinement and synchronization of requested files with their language server.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use super::session::{run_blocking, ClientContext, SessionLease};
 use super::{lock, DaemonState};
@@ -10,6 +11,7 @@ use crate::daemon::root::{
 };
 use crate::daemon::sync::{FileSnapshot, SyncAction};
 use crate::error::{CallwakeError, Result};
+use crate::lsp::readiness::ReadinessSignal;
 
 /// A document the language server has received, ready to be queried.
 pub(super) struct SyncedDocument {
@@ -50,6 +52,9 @@ impl DaemonState {
             session = self.acquire_session(&key, client).await?;
             session.has_other_options(&file);
         }
+        if let Some(reason) = session.client.missing_support(Language::from_path(&file)?) {
+            return Err(CallwakeError::Config(reason.to_string()));
+        }
         Ok((session, file))
     }
 
@@ -81,23 +86,38 @@ impl DaemonState {
     }
 
     /// Synchronizes `canonical_file`, other disk edits and watched file events.
+    ///
+    /// Everything that matters to the caller was written before `since`, except for what the system
+    /// reports. That way, many requests that belong together read each open file only once.
     pub(super) async fn sync_file(
         session: SessionLease,
         canonical_file: PathBuf,
+        since: Option<Instant>,
     ) -> Result<SyncedDocument> {
         let client = &session.client;
+        let since = since.filter(|_| session.watches_files());
         let mut documents = session.documents.lock().await;
         session.send_watched_events(&mut documents).await?;
         session.reload_unread_files(&mut documents).await?;
-        session.close_deleted(&mut documents).await?;
+        session.close_deleted(&mut documents, since).await?;
         session
-            .update_other_documents(&mut documents, &canonical_file)
+            .update_other_documents(&mut documents, &canonical_file, since)
             .await?;
 
+        if documents.has_to_reopen(&canonical_file) {
+            session
+                .close_document(&mut documents, &canonical_file)
+                .await?;
+        }
         // The session may cover several languages, so go by the file itself.
         let language = Language::from_path(&canonical_file)?;
         let pending = documents.diff_file(&canonical_file, language)?;
-        for path in documents.excess_documents(&pending) {
+        let excess = documents.excess_documents(&pending);
+        if !excess.is_empty() && client.language() == Language::Lua {
+            // For a closed document, it goes back to what it has read from the disk.
+            client.await_lua_watcher().await;
+        }
+        for path in excess {
             session.close_document(&mut documents, &path).await?;
         }
         let push_baseline = client.lock_diagnostics()?.revision();
@@ -117,21 +137,26 @@ impl DaemonState {
                 version,
                 replaced_end,
                 text,
-                is_same,
+                cause,
             } => {
                 client
-                    .did_change(uri, *version, *replaced_end, text, *is_same)
+                    .did_change(uri, *version, *replaced_end, text, *cause)
                     .await?;
                 uri.clone()
             }
             SyncAction::Unchanged { uri, .. } => uri.clone(),
         };
         let snapshot = documents.commit(&pending, push_baseline);
-        if let SyncAction::Change { uri, text, .. } = &pending.action {
+        let only_builds_on_save = client.progress().signal() == ReadinessSignal::BuildOnSave;
+        match &pending.action {
             // Synced content always comes from disk. Without the save notification,
             // servers that run a compiler on save would keep reporting its old results.
-            // Opening a document needs none: those servers run it once on startup anyway.
-            client.did_save(uri, text).await?;
+            SyncAction::Change { uri, text, .. } => client.did_save(uri, text).await?,
+            // Most of those run it once on startup, or when they are told about other files.
+            SyncAction::Open { uri, text, .. } if only_builds_on_save => {
+                client.did_save(uri, text).await?;
+            }
+            _ => {}
         }
         let edits = documents.edits();
         drop(documents);
@@ -154,7 +179,7 @@ impl DaemonState {
             let logger = self.logger.clone();
             tokio::spawn(async move {
                 let mut documents = session.documents.lock().await;
-                if let Err(err) = session.close_deleted(&mut documents).await {
+                if let Err(err) = session.close_deleted(&mut documents, None).await {
                     logger.warn(
                         "daemon:sync",
                         &format!("failed to close deleted documents: {err}"),

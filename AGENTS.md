@@ -9,7 +9,7 @@ Callwake is one Rust binary that keeps language servers running between calls. I
 | Path | Contents |
 | --- | --- |
 | `src/main.rs`, `src/cli.rs` | Entry point, command line, `doctor`, exit codes |
-| `src/tools/` | The fourteen commands that are tools, and `hook`: path confinement, requests, text and JSON output. `dependents.rs` finds files by their imports, `edits.rs` changes code and takes it back, `undo.rs` does so later, `imports.rs` corrects imports, `leftovers.rs` finds unused files and libraries, `map.rs` describes a project, `several.rs` answers for several names, `changes.rs` asks git what has changed, `guard.rs` decides whether an agent may finish, and `before.rs` answers before it reads or edits |
+| `src/tools/` | The fourteen commands that are tools, and `hook`: path confinement, requests, text and JSON output. `dependents.rs` finds files by their imports, `edits.rs` changes code and takes it back, `undo.rs` does so later, `imports.rs` corrects imports, `leftovers.rs` finds unused files and libraries, `map.rs` describes a project, `several.rs` answers for several names, `changes.rs` asks git what has changed, `guard.rs` decides whether an agent may finish, and `before.rs` answers before it reads or edits, `links.rs` and `path_moves.rs` know how the newer languages refer to other files, and `script_tests.rs` how they run tests |
 | `src/mcp/stdio.rs` | MCP JSON-RPC loop and tool schema |
 | `src/daemon/client.rs` | Connects to the daemon and starts it on demand |
 | `src/daemon/server/` | The daemon: lifecycle, connections, RPC handlers, session pool, checks of Rust (`compile.rs`) |
@@ -17,18 +17,21 @@ Callwake is one Rust binary that keeps language servers running between calls. I
 | `src/daemon/registry.rs` | Built-in language servers, their discovery, `config.toml` and `callwake.toml` |
 | `src/daemon/trust.rs` | Which programs of a workspace may run |
 | `src/environment.rs` | Environment variables for the daemon and language servers |
-| `src/daemon/root.rs` | Languages, project roots, path confinement |
+| `src/daemon/languages.rs` | The languages, their files and manifests, and those that a user has added |
+| `src/daemon/root.rs` | Project roots, path confinement |
+| `src/daemon/zig.rs`, `src/daemon/scripts/` | Checks of Zig, PowerShell and Bash with their own programs |
 | `src/daemon/files.rs` | Reading files of a workspace, with a size limit |
 | `src/daemon/sync.rs`, `src/daemon/listing.rs` | Open documents, file watching, and the files in watched directories |
 | `src/ipc/` | Framing and handshake, Unix sockets (`unix.rs`), Windows named pipes and file watching (`windows.rs`), process trees (`processes.rs`) |
-| `src/lsp/` | LSP client, diagnostics store, readiness, status of results (`verdict.rs`), symbol lookup (`fuzzy.rs`), and what is special about the servers for Java, Kotlin, C#, Python, C and C++ (`java.rs`, `kotlin.rs`, `csharp.rs`, `python.rs`, `clangd.rs`) |
+| `src/lsp/` | LSP client, diagnostics store, readiness, status of results (`verdict.rs`), symbol lookup (`fuzzy.rs`, `symbols.rs`), how servers start and differ (`launch.rs`, `profile.rs`), switches in files that turn checks off (`switches.rs`), and a module for what is special about the server of each language, such as `java.rs`, `clangd.rs` or `scala.rs` |
 | `src/stats/`, `src/ui/`, `src/bench/` | Local statistics, dashboard, `callwake bench` |
-| `src/setup.rs`, `src/install/`, `src/update.rs` | `callwake setup` with the archives of `clangd` and `jdtls`, MCP client setup, self-update |
+| `src/setup.rs`, `src/install/`, `src/update.rs` | `callwake setup` with the archives of language servers, MCP client setup, self-update |
+| `src/provenance.rs` | Checks that a release was built by the workflow of this repository |
 | `src/error.rs` | `CallwakeError` and `DaemonError` |
 | `tests/` | End-to-end suites; `tests/support/` contains a scripted language server. `security.rs` and `repository_policy.rs` prove `docs/SECURITY.md` |
 | `bench/video/` | Measures and draws the animated comparison in the README |
 | `docs/` | User documentation: configuration, security model, benchmarks, and how answers are compared with those of compilers (`TESTING.md`) |
-| `scripts/` | `truth-harness.mjs`, `bench-v070.mjs` and `verify-gopls.mjs`, for Node.js without packages |
+| `scripts/` | `truth-harness.mjs` with `truth-languages.mjs`, `bench-v070.mjs` and `verify-gopls.mjs`, for Node.js without packages |
 | `build.rs` | Embeds `assets/callwake.ico` into Windows binaries |
 
 ## Commands
@@ -44,6 +47,7 @@ cargo test --test phase2_sessions_and_ipc    # one suite
 node scripts/truth-harness.mjs               # compares check and hook with cargo, tsc and pyright
 node scripts/truth-harness.mjs --only go,java,cpp     # with go, Gradle, and clang++ or g++
 node scripts/truth-harness.mjs --only csharp,kotlin   # with dotnet and Gradle, if their servers are on the PATH
+node scripts/truth-harness.mjs --only dart,php,lua    # and 11 more, see docs/TESTING.md
 node scripts/verify-gopls.mjs                # check, impact and outline with the real gopls
 cargo deny check                             # needs: cargo install cargo-deny --locked
 cargo audit --deny warnings                  # needs: cargo install cargo-audit --locked
@@ -107,5 +111,5 @@ Do not break these without discussing it in an issue first.
 - [ ] Platform-specific code is linted for the other platforms
 - [ ] `CHANGELOG.md` has an entry under `[Unreleased]` if users notice the change
 - [ ] `README.md`, `ARCHITECTURE.md`, `docs/`, `llms.txt` with its copy in `site/`, `site/index.html` and `skills/callwake/SKILL.md` match changed flags or output
-- [ ] New versions of `clangd` and `jdtls` in `src/setup.rs` come with the checksums that their makers publish
+- [ ] New versions of language servers in `src/setup.rs` come with the checksums that their makers publish
 - [ ] Numbers in documentation come from a command you ran
